@@ -11,6 +11,7 @@ import android.text.Html
 import android.text.format.DateUtils
 import android.view.Gravity
 import android.view.View
+import android.view.KeyEvent
 import android.view.ViewGroup
 import android.widget.*
 import kotlin.concurrent.thread
@@ -42,7 +43,25 @@ class MainActivity : Activity() {
         articles = store.all()
         setContentView(buildUi())
         render()
+        list.post { list.requestFocus() }
         if (articles.isEmpty()) refresh() else status.text = "${articles.size} cached · tap ⟳ to refresh"
+    }
+
+    private val isTv: Boolean get() =
+        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
+            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature("amazon.hardware.fire_tv") ||
+            packageManager.hasSystemFeature("android.software.leanback")
+
+    private fun focusableBg(bg: Int): android.graphics.drawable.StateListDrawable {
+        val focused = GradientDrawable().apply {
+            setColor(C.surface); cornerRadius = dp(14).toFloat()
+            setStroke(dp(3), C.mauve)
+        }
+        return android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focused)
+            addState(intArrayOf(), rounded(bg))
+        }
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -86,7 +105,7 @@ class MainActivity : Activity() {
         main.addView(status)
 
         list = ListView(this).apply {
-            divider = null; setPadding(dp(8), 0, dp(8), dp(12)); clipToPadding = false
+            divider = null; selector = focusableBg(C.base); isFocusable = true; setPadding(dp(8), 0, dp(8), dp(12)); clipToPadding = false
             setOnItemClickListener { _, _, pos, _ -> openArticle(visible()[pos]) }
             setOnItemLongClickListener { _, _, pos, _ ->
                 val a = visible()[pos]; a.starred = !a.starred; store.setStarred(a.id, a.starred)
@@ -114,8 +133,9 @@ class MainActivity : Activity() {
     }
 
     private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
-        text = label; setTextColor(C.text); background = rounded(C.surface, 12)
-        minWidth = dp(48); setOnClickListener { onClick() }
+        text = label; setTextColor(C.text); background = focusableBg(C.surface)
+        isFocusable = true; isFocusableInTouchMode = false
+        minWidth = dp(48); minHeight = dp(48); setOnClickListener { onClick() }
     }
 
     private fun visible(): List<Article> {
@@ -154,6 +174,7 @@ class MainActivity : Activity() {
                 text = "$label   $count"; setTextColor(if (filter == f) C.mauve else C.text)
                 textSize = 16f; setPadding(dp(8 + indent), dp(10), dp(8), dp(10))
                 if (bold) setTypeface(null, Typeface.BOLD)
+                isFocusable = true; background = focusableBg(C.mantle)
                 setOnClickListener { filter = f; navPanel.visibility = View.GONE; render() }
             }
             navPanel.addView(tv)
@@ -174,6 +195,7 @@ class MainActivity : Activity() {
                     text = "$feed   ${fa.count { !it.read }}"
                     setTextColor(if (filter == "feed:$feed") C.mauve else C.subtext)
                     textSize = 14f; setPadding(dp(24), dp(8), dp(8), dp(8))
+                    isFocusable = true; background = focusableBg(C.mantle)
                     setOnClickListener { filter = "feed:$feed"; navPanel.visibility = View.GONE; render() }
                 })
             }
@@ -183,6 +205,27 @@ class MainActivity : Activity() {
 
     private fun toggleNav() {
         navPanel.visibility = if (navPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        if (navPanel.visibility == View.VISIBLE) navPanel.post { navPanel.getChildAt(0)?.requestFocus() }
+        else list.requestFocus()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        when (keyCode) {
+            KeyEvent.KEYCODE_MENU -> { toggleNav(); return true }
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (articlePanel.visibility != View.VISIBLE) { refresh(); return true }
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_PAGE_DOWN ->
+                if (articlePanel.visibility == View.VISIBLE) { articlePanel.smoothScrollBy(0, dp(400)); return true }
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_PAGE_UP ->
+                if (articlePanel.visibility == View.VISIBLE) { articlePanel.smoothScrollBy(0, -dp(400)); return true }
+            KeyEvent.KEYCODE_STAR, KeyEvent.KEYCODE_BOOKMARK -> {
+                current?.let { it.starred = !it.starred; store.setStarred(it.id, it.starred)
+                    Toast.makeText(this, if (it.starred) "Starred" else "Unstarred", Toast.LENGTH_SHORT).show() }
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun refresh() {

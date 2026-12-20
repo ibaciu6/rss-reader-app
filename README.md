@@ -8,7 +8,7 @@ starred, search, mark-all-read, offline cache. Package `ro.ibaciu.reader`.
 
 ## Install
 
-GitHub Releases + Obtainium only — no Play Store / F-Droid.
+Android + Fire TV (leanback, D-pad). GitHub Releases + Obtainium only — no Play Store / F-Droid.
 Add `https://github.com/ibaciu6/rss-reader-app` in Obtainium, or sideload
 the APK from Releases. Updates install over previous versions (same signing
 key for every release — never lose/rotate it).
