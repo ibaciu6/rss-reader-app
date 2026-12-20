@@ -1,0 +1,168 @@
+name: Release APK
+
+# Builds the APK from source and publishes it as a GitHub Release asset.
+# Trigger: push a tag vX.Y.Z (must match VERSION), or run manually
+# (workflow_dispatch builds the VERSION in the tree and creates/updates
+# that release). Signing uses the repo secret DEBUG_KEYSTORE_BASE64 —
+# the same debug keystore as every previous release, so the certificate
+# (and assetlinks.json fingerprint + install-over updates) is preserved.
+# The keystore itself is never committed.
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Public certificate fingerprint (also in assetlinks.json).
+      EXPECTED_CERT_SHA256: "fb402b51db9ceb0ac2de8b98bb91c0d479dc5a5f01b4dc3ea859a88cad716433"
+      KOTLIN_VERSION: "2.0.20"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if this version already released (auto runs)
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "branch" ] && \
+             gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION exists; skipping."; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Resolve and verify version
+        if: steps.gate.outputs.skip != 'true'
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || {
+            echo "::error::VERSION '$VERSION' is not X.Y.Z"; exit 1; }
+          TAG="v$VERSION"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match VERSION ($TAG)."
+            echo "Bump VERSION + CHANGELOG.md first, then tag $TAG."
+            exit 1
+          fi
+          grep -q "^## \[$VERSION\]" CHANGELOG.md || {
+            echo "::error::CHANGELOG.md has no '## [$VERSION]' entry"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building $TAG"
+
+      - uses: actions/setup-java@v4
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK packages (platform 34, build-tools 34.0.0)
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install Kotlin compiler (build.sh expects toolchain/kotlinc)
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p toolchain
+          curl -fsSL -o /tmp/kotlin.zip \
+            "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip"
+          unzip -q /tmp/kotlin.zip -d toolchain
+          toolchain/kotlinc/bin/kotlinc -version
+
+      - name: Restore signing keystore from secret
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            echo "::error::Secret DEBUG_KEYSTORE_BASE64 is not set."
+            echo "Set it once: base64 -w0 debug.keystore | gh secret set DEBUG_KEYSTORE_BASE64"
+            echo "Refusing to generate a new keystore: a different certificate"
+            echo "breaks install-over updates and assetlinks verification."
+            exit 1
+          fi
+          mkdir -p build
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > build/debug.keystore
+          chmod 600 build/debug.keystore
+
+      - name: Run tests
+        if: steps.gate.outputs.skip != 'true'
+        run: bash tools/run_tests.sh
+
+      - name: Build APK
+        if: steps.gate.outputs.skip != 'true'
+        run: bash build.sh
+
+      - name: Verify APK version and signing certificate
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK="build/rss-reader-v${VERSION}.apk"
+          test -f "$APK"
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package:" | tee /tmp/badging.txt
+          grep -q "versionName='${VERSION}'" /tmp/badging.txt
+          CERT="$("$BT/apksigner" verify --print-certs "$APK" \
+            | sed -n 's/.*certificate SHA-256 digest: //p' | tr -d '[:space:]' | tr 'A-F' 'a-f')"
+          echo "APK cert SHA-256: $CERT"
+          if [ "$CERT" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::Signing certificate mismatch — wrong keystore in secret."
+            exit 1
+          fi
+          sha256sum "$APK"
+
+      - name: Extract changelog notes
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" {flag=1; next}
+            /^## \[/ && flag {exit}
+            flag {print}
+          ' CHANGELOG.md > /tmp/release-notes.md
+          test -s /tmp/release-notes.md
+          cat /tmp/release-notes.md
+
+      - name: Create or update GitHub Release
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          APK="build/rss-reader-v${VERSION}.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --title "Reader $TAG" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" "$APK" \
+              --target "$GITHUB_SHA" \
+              --title "Reader $TAG" \
+              --notes-file /tmp/release-notes.md
+          fi
+          gh release view "$TAG" --json url --jq .url
