@@ -19,6 +19,11 @@ key for every release — never lose/rotate it).
   fetched from each feed XML and cached in SQLite. Read/starred state is
   local and survives refresh (identity GUIDs). Gist sync is planned, off.
 - Long-press an article to star/unstar. ✓✓ marks the current view read.
+- Fire TV remote: D-pad Up/Down jumps between articles (selected card
+  has a mauve ring), OK opens, Left/MENU opens nav, hold MENU for the
+  virtual pointer (OK taps, BACK exits). In an article D-pad scrolls
+  and Left/Right move to the previous/next article. BACK is layered:
+  pointer, nav, article, search, top bar, then exit.
 - Original implementation; UI patterns are generic reader conventions
   (drawer, unread counts, cards). No third-party code/assets/branding.
 

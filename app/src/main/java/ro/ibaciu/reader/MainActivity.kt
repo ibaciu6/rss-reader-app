@@ -1,17 +1,27 @@
 package ro.ibaciu.reader
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.text.Html
 import android.text.format.DateUtils
 import android.view.Gravity
-import android.view.View
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import kotlin.concurrent.thread
@@ -19,10 +29,53 @@ import kotlin.concurrent.thread
 // Catppuccin Mocha
 object C {
     val base = Color.parseColor("#1E1E2E"); val mantle = Color.parseColor("#181825")
-    val surface = Color.parseColor("#313244"); val overlay = Color.parseColor("#6C7086")
+    val surface = Color.parseColor("#313244"); val surfaceHi = Color.parseColor("#45475A")
+    val overlay = Color.parseColor("#6C7086")
     val text = Color.parseColor("#CDD6F4"); val subtext = Color.parseColor("#A6ADC8")
     val mauve = Color.parseColor("#CBA6F7"); val blue = Color.parseColor("#89B4FA")
     val green = Color.parseColor("#A6E3A1"); val yellow = Color.parseColor("#F9E2AF")
+}
+
+/** Pure selection maths for the article list (unit-testable logic,
+ *  kept free of Android types). */
+object SelectionPolicy {
+    fun clamp(pos: Int, count: Int): Int =
+        if (count <= 0) 0 else pos.coerceIn(0, count - 1)
+
+    fun move(pos: Int, delta: Int, count: Int): Int = clamp(pos + delta, count)
+}
+
+/** Pure virtual-pointer maths, same behaviour as rss-player-app:
+ *  precise at first, accelerates while a direction is held. */
+object PointerPolicy {
+    data class Pos(val x: Float, val y: Float)
+
+    fun speedPxPerSec(heldMs: Long, density: Float): Float {
+        val t = heldMs.coerceIn(0L, 1200L) / 1200f
+        return (260f + (1150f - 260f) * t * t) * density
+    }
+
+    fun move(
+        pos: Pos, dirX: Int, dirY: Int, dtMs: Long, heldMs: Long,
+        width: Int, height: Int, density: Float, marginPx: Float,
+    ): Pos {
+        if (width <= 0 || height <= 0) return pos
+        val dist = speedPxPerSec(heldMs, density) * dtMs / 1000f
+        val scale = if (dirX != 0 && dirY != 0) 0.7071f else 1f
+        return Pos(
+            (pos.x + dirX * dist * scale)
+                .coerceIn(marginPx, (width - marginPx).coerceAtLeast(marginPx)),
+            (pos.y + dirY * dist * scale)
+                .coerceIn(marginPx, (height - marginPx).coerceAtLeast(marginPx)),
+        )
+    }
+
+    fun edgeScrollPx(pos: Pos, dirY: Int, height: Int, density: Float): Int {
+        if (height <= 0 || dirY == 0) return 0
+        val edge = 28f * density
+        val atEdge = (dirY < 0 && pos.y <= edge) || (dirY > 0 && pos.y >= height - edge)
+        return if (atEdge) (dirY * 14f * density).toInt() else 0
+    }
 }
 
 class MainActivity : Activity() {
@@ -30,12 +83,36 @@ class MainActivity : Activity() {
     private var articles: List<Article> = emptyList()
     private var filter: String = "unread"          // unread | all | starred | folder:X | feed:X
     private var query: String = ""
+    private lateinit var rootView: FrameLayout
     private lateinit var list: ListView
+    private lateinit var adapter: ArticleAdapter
     private lateinit var titleBar: TextView
     private lateinit var status: TextView
+    private lateinit var searchBox: EditText
     private lateinit var navPanel: LinearLayout
+    private var navScroll: ScrollView? = null
     private lateinit var articlePanel: ScrollView
+    private val topButtons = mutableListOf<Button>()
     private var current: Article? = null
+
+    // D-pad selection. The ListView selector is drawn *behind* the
+    // opaque card background, so the old selector-only highlight was
+    // invisible on Fire TV and selection appeared not to move. The
+    // selected card itself is highlighted instead, driven by this
+    // explicit position (see refreshSelectionHighlight).
+    private var selectedPos = 0
+
+    // Virtual pointer (Fire TV), same model as rss-player-app.
+    private lateinit var cursorView: CursorView
+    private var pointerMode = false
+    private var cursorPos = PointerPolicy.Pos(0f, 0f)
+    private val heldDirs = mutableSetOf<Int>()
+    private var holdStartMs = 0L
+    private var lastTickMs = 0L
+    private var lastHoverMs = 0L
+    private var menuDownMs = 0L
+    private var menuLongFired = false
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -43,8 +120,10 @@ class MainActivity : Activity() {
         articles = store.all()
         setContentView(buildUi())
         render()
-        list.post { list.requestFocus() }
-        if (articles.isEmpty()) refresh() else status.text = "${articles.size} cached · tap ⟳ to refresh"
+        focusList()
+        if (articles.isEmpty()) refresh()
+        else status.text = "${articles.size} cached · tap ⟳ to refresh" +
+            if (isTv) " · D-pad selects, OK opens, MENU nav, hold MENU pointer" else ""
     }
 
     private val isTv: Boolean get() =
@@ -53,12 +132,12 @@ class MainActivity : Activity() {
             packageManager.hasSystemFeature("amazon.hardware.fire_tv") ||
             packageManager.hasSystemFeature("android.software.leanback")
 
-    private fun focusableBg(bg: Int): android.graphics.drawable.StateListDrawable {
+    private fun focusableBg(bg: Int): StateListDrawable {
         val focused = GradientDrawable().apply {
-            setColor(C.surface); cornerRadius = dp(14).toFloat()
+            setColor(C.surfaceHi); cornerRadius = dp(14).toFloat()
             setStroke(dp(3), C.mauve)
         }
-        return android.graphics.drawable.StateListDrawable().apply {
+        return StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_focused), focused)
             addState(intArrayOf(), rounded(bg))
         }
@@ -68,54 +147,89 @@ class MainActivity : Activity() {
     private fun rounded(bg: Int, radius: Int = 14): GradientDrawable =
         GradientDrawable().apply { setColor(bg); cornerRadius = dp(radius).toFloat() }
 
+    /** Selected article card: lighter fill + thick mauve ring, on the
+     *  card itself so it cannot be hidden behind it. */
+    private fun selectedCardBg(): GradientDrawable = GradientDrawable().apply {
+        setColor(C.surfaceHi); cornerRadius = dp(14).toFloat()
+        setStroke(dp(3), C.mauve)
+    }
+
     private fun buildUi(): View {
         val root = FrameLayout(this).apply { setBackgroundColor(C.base) }
+        rootView = root
         val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(C.mantle); setPadding(dp(8), dp(10), dp(8), dp(10))
         }
-        top.addView(button("☰") { toggleNav() })
+        top.addView(topButton("☰") { toggleNav() })
         titleBar = TextView(this).apply {
             text = "Unread"; setTextColor(C.text); textSize = 20f
             setTypeface(null, Typeface.BOLD); setPadding(dp(8), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         top.addView(titleBar)
-        top.addView(button("✓✓") { markAllRead() })
-        top.addView(button("⟳") { refresh() })
+        if (isTv) top.addView(topButton("🖱") { enterPointerMode() })
+        top.addView(topButton("✓✓") { markAllRead() })
+        top.addView(topButton("⟳") { refresh() })
         main.addView(top)
 
-        val search = EditText(this).apply {
+        searchBox = EditText(this).apply {
             hint = "Search articles"; setHintTextColor(C.overlay); setTextColor(C.text)
             background = rounded(C.surface, 12); setPadding(dp(14), dp(10), dp(14), dp(10))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(10), dp(12), dp(4)) }
             addTextChangedListener(object : android.text.TextWatcher {
-                override fun afterTextChanged(s: android.text.Editable?) { query = s?.toString() ?: ""; render() }
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    query = s?.toString() ?: ""; selectedPos = 0; render()
+                }
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             })
         }
-        main.addView(search)
+        main.addView(searchBox)
 
         status = TextView(this).apply {
             setTextColor(C.subtext); textSize = 12f; setPadding(dp(14), dp(4), dp(14), dp(4))
         }
         main.addView(status)
 
+        adapter = ArticleAdapter(emptyList())
         list = ListView(this).apply {
-            divider = null; selector = focusableBg(C.base); isFocusable = true; setPadding(dp(8), 0, dp(8), dp(12)); clipToPadding = false
-            setOnItemClickListener { _, _, pos, _ -> openArticle(visible()[pos]) }
-            setOnItemLongClickListener { _, _, pos, _ ->
-                val a = visible()[pos]; a.starred = !a.starred; store.setStarred(a.id, a.starred)
-                Toast.makeText(this@MainActivity, if (a.starred) "Starred" else "Unstarred", Toast.LENGTH_SHORT).show()
-                render(); true
+            divider = null
+            // No selector: selection is painted on the card itself.
+            selector = ColorDrawable(Color.TRANSPARENT)
+            isFocusable = true; isFocusableInTouchMode = false
+            itemsCanFocus = false
+            choiceMode = AbsListView.CHOICE_MODE_SINGLE
+            setPadding(dp(8), 0, dp(8), dp(12)); clipToPadding = false
+            this.adapter = this@MainActivity.adapter
+            setOnItemClickListener { _, _, pos, _ ->
+                selectedPos = pos; openArticle(visible()[pos])
             }
+            setOnItemLongClickListener { _, _, pos, _ ->
+                selectedPos = pos; toggleStar(visible()[pos]); true
+            }
+            setOnItemSelectedListener(object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?, view: View?, pos: Int, id: Long,
+                ) {
+                    if (pos != selectedPos) { selectedPos = pos; refreshSelectionHighlight() }
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            })
         }
         main.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(main)
 
+        articlePanel = ScrollView(this).apply {
+            setBackgroundColor(C.base); visibility = View.GONE
+            isFocusable = true; isFocusableInTouchMode = false
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        root.addView(articlePanel)
+
+        // Nav above the article so MENU works from inside an article.
         navPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(C.mantle)
             visibility = View.GONE; setPadding(dp(16), dp(20), dp(16), dp(20))
@@ -124,11 +238,8 @@ class MainActivity : Activity() {
         }
         root.addView(navPanel)
 
-        articlePanel = ScrollView(this).apply {
-            setBackgroundColor(C.base); visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(-1, -1)
-        }
-        root.addView(articlePanel)
+        cursorView = CursorView(this).apply { visibility = View.GONE }
+        root.addView(cursorView, FrameLayout.LayoutParams(-1, -1))
         return root
     }
 
@@ -137,6 +248,9 @@ class MainActivity : Activity() {
         isFocusable = true; isFocusableInTouchMode = false
         minWidth = dp(48); minHeight = dp(48); setOnClickListener { onClick() }
     }
+
+    private fun topButton(label: String, onClick: () -> Unit): Button =
+        button(label, onClick).also { topButtons.add(it) }
 
     private fun visible(): List<Article> {
         var v = when {
@@ -161,71 +275,476 @@ class MainActivity : Activity() {
             filter.startsWith("feed:") -> filter.drop(5); else -> "Reader"
         }
         val items = visible()
-        list.adapter = ArticleAdapter(items)
+        selectedPos = SelectionPolicy.clamp(selectedPos, items.size)
+        // Reuse one adapter: replacing it on every render reset the
+        // ListView selection/scroll, another reason D-pad position
+        // appeared lost.
+        adapter.items = items
+        adapter.notifyDataSetChanged()
+        if (items.isNotEmpty()) {
+            list.setItemChecked(selectedPos, true)
+            list.setSelection(selectedPos)
+        }
         val unread = articles.count { !it.read }
-        status.text = "${items.size} shown · $unread unread · ${articles.size} total"
+        status.text = "${items.size} shown · $unread unread · ${articles.size} total" +
+            if (items.isNotEmpty()) " · ${selectedPos + 1}/${items.size}" else ""
+        list.post { refreshSelectionHighlight() }
         buildNav()
+    }
+
+    /** Paint the selection ring on the visible cards. */
+    private fun refreshSelectionHighlight() {
+        for (i in 0 until list.childCount) {
+            val wrap = list.getChildAt(i) as? LinearLayout ?: continue
+            val card = wrap.getChildAt(0) ?: continue
+            val pos = list.firstVisiblePosition + i
+            card.background = if (pos == selectedPos) selectedCardBg() else rounded(C.surface)
+        }
+    }
+
+    private fun focusList() {
+        list.post {
+            list.requestFocus()
+            if (adapter.count > 0) {
+                list.setSelection(selectedPos)
+                list.setItemChecked(selectedPos, true)
+            }
+            refreshSelectionHighlight()
+        }
+    }
+
+    /** Move the D-pad selection by [delta] items and scroll it into
+     *  view. This is the selected-item jump the remote drives. */
+    private fun moveSelection(delta: Int) {
+        val items = visible()
+        if (items.isEmpty()) return
+        selectedPos = SelectionPolicy.move(selectedPos, delta, items.size)
+        list.requestFocus()
+        list.setItemChecked(selectedPos, true)
+        list.setSelection(selectedPos)
+        list.smoothScrollToPosition(selectedPos)
+        status.text = "${selectedPos + 1}/${items.size} · ${items[selectedPos].feedTitle}"
+        list.post { refreshSelectionHighlight() }
+    }
+
+    private fun openSelected() {
+        val items = visible()
+        if (items.isEmpty()) return
+        selectedPos = SelectionPolicy.clamp(selectedPos, items.size)
+        openArticle(items[selectedPos])
+    }
+
+    private fun toggleStar(a: Article) {
+        a.starred = !a.starred; store.setStarred(a.id, a.starred)
+        Toast.makeText(this, if (a.starred) "Starred" else "Unstarred", Toast.LENGTH_SHORT).show()
+        render()
     }
 
     private fun buildNav() {
         navPanel.removeAllViews()
-        fun row(label: String, count: Int, f: String, bold: Boolean = false, indent: Int = 0) {
+        fun row(label: String, count: Int?, f: String?, bold: Boolean = false, indent: Int = 0,
+                action: (() -> Unit)? = null) {
             val tv = TextView(this).apply {
-                text = "$label   $count"; setTextColor(if (filter == f) C.mauve else C.text)
+                text = if (count != null) "$label   $count" else label
+                setTextColor(if (f != null && filter == f) C.mauve else C.text)
                 textSize = 16f; setPadding(dp(8 + indent), dp(10), dp(8), dp(10))
                 if (bold) setTypeface(null, Typeface.BOLD)
-                isFocusable = true; background = focusableBg(C.mantle)
-                setOnClickListener { filter = f; navPanel.visibility = View.GONE; render() }
+                isFocusable = true; isFocusableInTouchMode = false
+                background = focusableBg(C.mantle)
+                setOnClickListener {
+                    if (action != null) action()
+                    else if (f != null) selectFilter(f)
+                }
             }
             navPanel.addView(tv)
         }
         row("● Unread", articles.count { !it.read }, "unread", true)
         row("All articles", articles.size, "all")
         row("★ Starred", articles.count { it.starred }, "starred")
-        val scroll = ScrollView(this); val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (isTv) row("🖱 Pointer (hold MENU)", null, null) {
+            navPanel.visibility = View.GONE; enterPointerMode()
+        }
+        val scroll = ScrollView(this); navScroll = scroll
+        val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         articles.groupBy { it.folder }.toSortedMap().forEach { (folder, arts) ->
             inner.addView(TextView(this).apply {
                 text = "$folder   ${arts.count { !it.read }}"
                 setTextColor(if (filter == "folder:$folder") C.mauve else C.blue)
                 textSize = 15f; setTypeface(null, Typeface.BOLD); setPadding(dp(8), dp(16), dp(8), dp(6))
-                setOnClickListener { filter = "folder:$folder"; navPanel.visibility = View.GONE; render() }
+                isFocusable = true; isFocusableInTouchMode = false
+                background = focusableBg(C.mantle)
+                setOnClickListener { selectFilter("folder:$folder") }
             })
             arts.groupBy { it.feedTitle }.toSortedMap().forEach { (feed, fa) ->
                 inner.addView(TextView(this).apply {
                     text = "$feed   ${fa.count { !it.read }}"
                     setTextColor(if (filter == "feed:$feed") C.mauve else C.subtext)
                     textSize = 14f; setPadding(dp(24), dp(8), dp(8), dp(8))
-                    isFocusable = true; background = focusableBg(C.mantle)
-                    setOnClickListener { filter = "feed:$feed"; navPanel.visibility = View.GONE; render() }
+                    isFocusable = true; isFocusableInTouchMode = false
+                    background = focusableBg(C.mantle)
+                    setOnClickListener { selectFilter("feed:$feed") }
                 })
             }
         }
         scroll.addView(inner); navPanel.addView(scroll)
     }
 
-    private fun toggleNav() {
-        navPanel.visibility = if (navPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        if (navPanel.visibility == View.VISIBLE) navPanel.post { navPanel.getChildAt(0)?.requestFocus() }
-        else list.requestFocus()
+    private fun selectFilter(f: String) {
+        filter = f; selectedPos = 0
+        navPanel.visibility = View.GONE
+        articlePanel.visibility = View.GONE; current = null
+        render(); focusList()
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        when (keyCode) {
-            KeyEvent.KEYCODE_MENU -> { toggleNav(); return true }
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                if (articlePanel.visibility != View.VISIBLE) { refresh(); return true }
+    private fun toggleNav() {
+        navPanel.visibility = if (navPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        if (navPanel.visibility == View.VISIBLE) {
+            navPanel.bringToFront()
+            if (pointerMode) cursorView.bringToFront()
+            navPanel.post { navPanel.getChildAt(0)?.requestFocus() }
+        } else if (articlePanel.visibility == View.VISIBLE) {
+            articlePanel.requestFocus()
+        } else focusList()
+    }
+
+    // ------------------------------------------------------------------
+    // Remote keys. dispatchKeyEvent runs ahead of the focused view, so
+    // BACK/MENU/D-pad work even when focus sits in the search field,
+    // on a link in the article, or nowhere useful — the same BACK
+    // intercept rss-player-app uses against the embed iframe trap.
+    // ------------------------------------------------------------------
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (pointerMode) return dispatchPointerKey(event)
+
+        if (event.keyCode == KeyEvent.KEYCODE_MENU) {
+            // Short press: nav toggle. Long press (600ms): pointer.
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> {
+                    if (event.repeatCount == 0) {
+                        menuDownMs = SystemClock.uptimeMillis()
+                        menuLongFired = false
+                        mainHandler.postDelayed({
+                            if (menuDownMs > 0L && !menuLongFired) {
+                                menuLongFired = true
+                                navPanel.visibility = View.GONE
+                                enterPointerMode()
+                            }
+                        }, 600)
+                    }
+                    return true
+                }
+                KeyEvent.ACTION_UP -> {
+                    val wasLong = menuLongFired
+                    menuDownMs = 0L; menuLongFired = false
+                    if (!wasLong) toggleNav()
+                    return true
+                }
             }
-            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_PAGE_DOWN ->
-                if (articlePanel.visibility == View.VISIBLE) { articlePanel.smoothScrollBy(0, dp(400)); return true }
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_PAGE_UP ->
-                if (articlePanel.visibility == View.VISIBLE) { articlePanel.smoothScrollBy(0, -dp(400)); return true }
+            return true
+        }
+
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                if (!handleBack()) super.onBackPressed()
+            }
+            return true
+        }
+
+        if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+
+        val navOpen = navPanel.visibility == View.VISIBLE
+        val articleOpen = articlePanel.visibility == View.VISIBLE
+        val focus = currentFocus
+        val focusInTopBar = focus != null && topButtons.any { it === focus }
+        val focusInArticleActions = focus?.tag == "articleAction"
+
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (!articleOpen) { refresh(); return true }
+            }
             KeyEvent.KEYCODE_STAR, KeyEvent.KEYCODE_BOOKMARK -> {
-                current?.let { it.starred = !it.starred; store.setStarred(it.id, it.starred)
-                    Toast.makeText(this, if (it.starred) "Starred" else "Unstarred", Toast.LENGTH_SHORT).show() }
+                val target = if (articleOpen) current
+                    else visible().getOrNull(selectedPos)
+                target?.let { toggleStar(it); if (articleOpen) openArticle(it) }
                 return true
             }
         }
-        return super.onKeyDown(keyCode, event)
+
+        if (navOpen) {
+            // System focus walks the nav rows; RIGHT/BACK leave it.
+            if (event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) { toggleNav(); return true }
+            return super.dispatchKeyEvent(event)
+        }
+
+        if (articleOpen) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_PAGE_DOWN,
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    articlePanel.smoothScrollBy(0, dp(400)); return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_PAGE_UP,
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    if (articlePanel.scrollY <= 0 && !focusInArticleActions) {
+                        // At the top, UP reaches the article actions.
+                        (articlePanel.getChildAt(0) as? LinearLayout)
+                            ?.getChildAt(0)?.let { row ->
+                                (row as? LinearLayout)?.getChildAt(0)?.requestFocus()
+                            }
+                    } else articlePanel.smoothScrollBy(0, -dp(400))
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (!focusInArticleActions) { stepArticle(-1); return true }
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (!focusInArticleActions) { stepArticle(1); return true }
+                }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> { stepArticle(1); return true }
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { stepArticle(-1); return true }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    if (!focusInArticleActions) {
+                        current?.let {
+                            if (it.link.isNotBlank())
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it.link)))
+                        }
+                        return true
+                    }
+                }
+            }
+            return super.dispatchKeyEvent(event)
+        }
+
+        // Article list.
+        if (focus === searchBox) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_DOWN -> { focusList(); return true }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    topButtons.firstOrNull()?.requestFocus(); return true
+                }
+            }
+            return super.dispatchKeyEvent(event)
+        }
+        if (focusInTopBar) {
+            if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) { focusList(); return true }
+            return super.dispatchKeyEvent(event)
+        }
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_DOWN -> { moveSelection(1); return true }
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (selectedPos <= 0) topButtons.firstOrNull()?.requestFocus()
+                else moveSelection(-1)
+                return true
+            }
+            KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                moveSelection(10); return true
+            }
+            KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                moveSelection(-10); return true
+            }
+            KeyEvent.KEYCODE_MEDIA_NEXT -> { moveSelection(1); return true }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { moveSelection(-1); return true }
+            KeyEvent.KEYCODE_DPAD_LEFT -> { toggleNav(); return true }
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (event.repeatCount == 0) openSelected()
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    /** Layered BACK, intercepted before the focused view (search
+     *  field, article links) can swallow it. Returns true when a
+     *  layer was closed; false means "really leave". On TV the first
+     *  BACK at the root list surfaces the top bar (like the player's
+     *  toolbar) instead of exiting; BACK there exits. */
+    private fun handleBack(): Boolean {
+        when {
+            pointerMode -> exitPointerMode()
+            navPanel.visibility == View.VISIBLE -> {
+                navPanel.visibility = View.GONE
+                if (articlePanel.visibility == View.VISIBLE) articlePanel.requestFocus()
+                else focusList()
+            }
+            articlePanel.visibility == View.VISIBLE -> closeArticle()
+            currentFocus === searchBox || query.isNotEmpty() -> {
+                if (query.isNotEmpty()) searchBox.setText("")
+                focusList()
+            }
+            isTv && topButtons.none { it === currentFocus } -> {
+                topButtons.firstOrNull()?.requestFocus()
+                Toast.makeText(this, "BACK again to exit", Toast.LENGTH_SHORT).show()
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (!handleBack()) super.onBackPressed()
+    }
+
+    // ------------------------------------------------------------------
+    // Virtual pointer (Fire TV), ported from rss-player-app: D-pad
+    // cursor, OK taps at the cursor (native touch dispatch, so list
+    // items, buttons, search and article links all work), BACK/MENU
+    // exit, edge-scrolls the list/article/nav.
+    // ------------------------------------------------------------------
+    private val pointerTick = object : Runnable {
+        override fun run() {
+            if (!pointerMode || heldDirs.isEmpty()) return
+            val now = SystemClock.uptimeMillis()
+            val dt = (now - lastTickMs).coerceIn(1L, 50L)
+            lastTickMs = now
+            val dirX = (if (KeyEvent.KEYCODE_DPAD_RIGHT in heldDirs) 1 else 0) -
+                (if (KeyEvent.KEYCODE_DPAD_LEFT in heldDirs) 1 else 0)
+            val dirY = (if (KeyEvent.KEYCODE_DPAD_DOWN in heldDirs) 1 else 0) -
+                (if (KeyEvent.KEYCODE_DPAD_UP in heldDirs) 1 else 0)
+            val density = resources.displayMetrics.density
+            cursorPos = PointerPolicy.move(
+                cursorPos, dirX, dirY, dt, now - holdStartMs,
+                cursorView.width, cursorView.height, density, dp(10).toFloat(),
+            )
+            cursorView.setCursor(cursorPos.x, cursorPos.y)
+            val scroll = PointerPolicy.edgeScrollPx(
+                cursorPos, dirY, cursorView.height, density,
+            )
+            if (scroll != 0) when {
+                navPanel.visibility == View.VISIBLE -> navScroll?.smoothScrollBy(0, scroll)
+                articlePanel.visibility == View.VISIBLE -> articlePanel.smoothScrollBy(0, scroll)
+                else -> list.smoothScrollBy(scroll, 0)
+            }
+            if (now - lastHoverMs > 90) {
+                lastHoverMs = now
+                dispatchHover(cursorPos.x, cursorPos.y)
+            }
+            mainHandler.postDelayed(this, 16)
+        }
+    }
+
+    private fun dispatchPointerKey(event: KeyEvent): Boolean {
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (heldDirs.isEmpty()) {
+                        holdStartMs = SystemClock.uptimeMillis()
+                        lastTickMs = holdStartMs
+                        mainHandler.post(pointerTick)
+                    }
+                    heldDirs.add(event.keyCode)
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    heldDirs.remove(event.keyCode)
+                }
+            }
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) tapAtCursor()
+            }
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    exitPointerMode()
+                }
+            }
+        }
+        return true
+    }
+
+    private fun enterPointerMode() {
+        pointerMode = true
+        heldDirs.clear()
+        if (cursorPos.x == 0f && cursorPos.y == 0f) {
+            val w = if (cursorView.width > 0) cursorView.width
+                else resources.displayMetrics.widthPixels
+            val h = if (cursorView.height > 0) cursorView.height
+                else resources.displayMetrics.heightPixels
+            cursorPos = PointerPolicy.Pos(w / 2f, h / 2f)
+        }
+        cursorView.setCursor(cursorPos.x, cursorPos.y)
+        cursorView.visibility = View.VISIBLE
+        cursorView.bringToFront()
+        Toast.makeText(this, "Pointer: D-pad moves, OK taps, BACK exits", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun exitPointerMode() {
+        pointerMode = false
+        heldDirs.clear()
+        cursorView.visibility = View.GONE
+        when {
+            navPanel.visibility == View.VISIBLE ->
+                navPanel.post { navPanel.getChildAt(0)?.requestFocus() }
+            articlePanel.visibility == View.VISIBLE -> articlePanel.requestFocus()
+            else -> focusList()
+        }
+    }
+
+    private fun dispatchHover(x: Float, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        val ev = MotionEvent.obtain(now, now, MotionEvent.ACTION_HOVER_MOVE, x, y, 0)
+        ev.source = InputDevice.SOURCE_MOUSE
+        rootView.dispatchGenericMotionEvent(ev)
+        ev.recycle()
+    }
+
+    private fun tapAtCursor() {
+        val x = cursorPos.x; val y = cursorPos.y
+        dispatchHover(x, y)
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+        down.source = InputDevice.SOURCE_TOUCHSCREEN
+        rootView.dispatchTouchEvent(down)
+        down.recycle()
+        cursorView.flash()
+        mainHandler.postDelayed({
+            val up = MotionEvent.obtain(
+                downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0,
+            )
+            up.source = InputDevice.SOURCE_TOUCHSCREEN
+            rootView.dispatchTouchEvent(up)
+            up.recycle()
+        }, 70)
+    }
+
+    /** High-contrast cursor ring, readable from the sofa. Never
+     *  consumes touches: pointer taps must reach the UI under it. */
+    private inner class CursorView(context: Context) : View(context) {
+        private var cx = 0f
+        private var cy = 0f
+        private var flashUntil = 0L
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = dp(3).toFloat(); color = C.yellow
+        }
+        private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = dp(6).toFloat()
+            color = Color.argb(200, 0x11, 0x11, 0x1b)
+        }
+        private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL; color = Color.WHITE
+        }
+
+        init { isFocusable = false; isClickable = false }
+
+        fun setCursor(x: Float, y: Float) { cx = x; cy = y; invalidate() }
+        fun flash() { flashUntil = SystemClock.uptimeMillis() + 180; invalidate() }
+
+        override fun dispatchTouchEvent(ev: MotionEvent?): Boolean = false
+        override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean = false
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val r = dp(if (SystemClock.uptimeMillis() < flashUntil) 13 else 17).toFloat()
+            canvas.drawCircle(cx, cy, r, outline)
+            canvas.drawCircle(cx, cy, r, ring)
+            val tick = dp(7).toFloat()
+            canvas.drawLine(cx - r - tick, cy, cx - r + tick / 2, cy, ring)
+            canvas.drawLine(cx + r - tick / 2, cy, cx + r + tick, cy, ring)
+            canvas.drawLine(cx, cy - r - tick, cx, cy - r + tick / 2, ring)
+            canvas.drawLine(cx, cy + r - tick / 2, cx, cy + r + tick, ring)
+            canvas.drawCircle(cx, cy, dp(3).toFloat(), dot)
+            if (SystemClock.uptimeMillis() < flashUntil) postInvalidateDelayed(60)
+        }
     }
 
     private fun refresh() {
@@ -240,7 +759,14 @@ class MainActivity : Activity() {
                     } catch (_: Exception) { /* one bad feed must not stop refresh */ }
                 }
                 val all = store.all()
-                runOnUiThread { articles = all; render(); status.text = "Refreshed · $n items from ${feeds.size} feeds" }
+                runOnUiThread {
+                    articles = all; render()
+                    status.text = "Refreshed · $n items from ${feeds.size} feeds"
+                    if (isTv && articlePanel.visibility != View.VISIBLE &&
+                        navPanel.visibility != View.VISIBLE &&
+                        currentFocus !== searchBox && !pointerMode
+                    ) focusList()
+                }
             } catch (e: Exception) {
                 runOnUiThread { status.text = "Refresh failed: ${e.message}" }
             }
@@ -253,18 +779,43 @@ class MainActivity : Activity() {
         Toast.makeText(this, "Marked ${ids.size} read", Toast.LENGTH_SHORT).show()
     }
 
+    private fun closeArticle() {
+        articlePanel.visibility = View.GONE
+        current = null
+        render(); focusList()
+    }
+
+    private fun stepArticle(delta: Int) {
+        val items = visible()
+        val idx = items.indexOfFirst { it.id == current?.id }
+        if (idx < 0) return
+        val next = idx + delta
+        if (next !in items.indices) {
+            Toast.makeText(
+                this, if (delta > 0) "Last article" else "First article", Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        selectedPos = next
+        openArticle(items[next])
+    }
+
     private fun openArticle(a: Article) {
         current = a
+        val idx = visible().indexOfFirst { it.id == a.id }
+        if (idx >= 0) selectedPos = idx
         if (!a.read) { a.read = true; store.setRead(a.id, true) }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(16), dp(18), dp(32))
         }
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        actions.addView(button("← Back") { articlePanel.visibility = View.GONE; render() })
-        actions.addView(button(if (a.starred) "★" else "☆") {
+        fun action(label: String, onClick: () -> Unit) =
+            button(label, onClick).apply { tag = "articleAction" }
+        actions.addView(action("← Back") { closeArticle() })
+        actions.addView(action(if (a.starred) "★" else "☆") {
             a.starred = !a.starred; store.setStarred(a.id, a.starred); openArticle(a)
         })
-        actions.addView(button("Open original") {
+        actions.addView(action("Open original") {
             if (a.link.isNotBlank()) startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(a.link)))
         })
         col.addView(actions)
@@ -287,26 +838,22 @@ class MainActivity : Activity() {
         })
         articlePanel.removeAllViews(); articlePanel.addView(col)
         articlePanel.visibility = View.VISIBLE; articlePanel.scrollTo(0, 0)
+        articlePanel.bringToFront()
+        if (pointerMode) cursorView.bringToFront()
+        articlePanel.post { if (!pointerMode) articlePanel.requestFocus() }
     }
 
-    override fun onBackPressed() {
-        when {
-            articlePanel.visibility == View.VISIBLE -> { articlePanel.visibility = View.GONE; render() }
-            navPanel.visibility == View.VISIBLE -> navPanel.visibility = View.GONE
-            else -> super.onBackPressed()
-        }
-    }
-
-    inner class ArticleAdapter(val items: List<Article>) : BaseAdapter() {
+    inner class ArticleAdapter(var items: List<Article>) : BaseAdapter() {
         override fun getCount() = items.size
         override fun getItem(p: Int) = items[p]
         override fun getItemId(p: Int) = p.toLong()
         override fun getView(p: Int, convert: View?, parent: ViewGroup?): View {
             val a = items[p]
             val card = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL; background = rounded(C.surface)
+                orientation = LinearLayout.VERTICAL
+                background = if (p == selectedPos) selectedCardBg() else rounded(C.surface)
                 setPadding(dp(14), dp(12), dp(14), dp(12))
-                layoutParams = AbsListView.LayoutParams(-1, -2).apply { }
+                layoutParams = AbsListView.LayoutParams(-1, -2)
             }
             val wrap = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL; setPadding(0, dp(5), 0, dp(5))
