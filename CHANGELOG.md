@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0] - 2026-12-21
+- Fire TV D-pad selection fixed: the selected article card itself is
+  highlighted (mauve ring) and D-pad Up/Down jumps item to item
+  (Page/FF/RW jump 10, OK/Right opens, Left opens nav, Up from the
+  first item reaches the top bar). Selection survives refresh/render.
+- BACK intercept like rss-player-app: remote keys are handled in
+  dispatchKeyEvent before the focused view, layered pointer > nav >
+  article > search > top bar > exit, so BACK never gets swallowed
+  by the search field or article links.
+- Virtual pointer like rss-player-app: hold MENU (or nav/top-bar
+  Pointer) for a D-pad cursor, OK taps, BACK/MENU exits, edge-scroll.
+- Article: D-pad scrolls, Left/Right previous/next article, OK opens
+  original, STAR stars (also stars the selected list item).
+
 ## [0.2.0] - 2026-12-21
 - Fire TV / Android TV: leanback launcher + banner, touchscreen not
   required, D-pad focus highlight (mauve ring), MENU toggles nav,
