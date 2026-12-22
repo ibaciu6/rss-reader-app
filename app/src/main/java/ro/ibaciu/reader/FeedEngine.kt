@@ -170,6 +170,25 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx, "reader.db", null, 1) {
     private fun update(id: String, col: String, v: Boolean) {
         writableDatabase.update("articles", ContentValues().apply { put(col, if (v) 1 else 0) }, "id=?", arrayOf(id))
     }
+    /** Batch-restore read/starred (Undo). */
+    fun setStates(states: Map<String, Pair<Boolean, Boolean>>) {
+        val db = writableDatabase; db.beginTransaction()
+        try {
+            states.forEach { (id, rs) ->
+                db.update("articles", ContentValues().apply {
+                    put("read", if (rs.first) 1 else 0)
+                    put("starred", if (rs.second) 1 else 0)
+                }, "id=?", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+    fun existingIds(): Set<String> {
+        val out = mutableSetOf<String>()
+        readableDatabase.query("articles", arrayOf("id"), null, null, null, null, null)
+            .use { c -> while (c.moveToNext()) out += c.getString(0) }
+        return out
+    }
     fun markAllRead(ids: List<String>) {
         val db = writableDatabase; db.beginTransaction()
         try { ids.forEach { db.update("articles", ContentValues().apply { put("read", 1) }, "id=?", arrayOf(it)) }

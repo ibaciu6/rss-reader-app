@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.0] - 2026-12-22
+- Tranche 2 (all): grouping by feed/date with collapsible headers;
+  mark unread (long-press/article toolbar) and Undo for swipe-read,
+  mark-all-read and scroll-marking; Magazine layout (hero + grid,
+  2 columns phone, 3-4 Fire TV); opt-in scroll-marks-read.
+- Themes: Catppuccin Mocha (default), Midnight OLED, Slate, Light.
+- Listen (text-to-speech) in the article toolbar with speed option;
+  media Play/Pause toggles it on Fire TV, BACK stops it.
+- Background refresh off/1h/3h/6h with unmetered-only option and
+  quiet notifications only for folders opted in (Options).
+- Play opens rss-player-app when installed, browser fallback.
+- All settings global/sticky across feeds.
+
 ## [0.4.2] - 2026-12-22
 - Article toolbar fits the screen: compact weighted icon actions
   (back/star/original/share/A-/A+/prev/next), no cut-off buttons;
