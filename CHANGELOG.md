@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.3.2] - 2026-12-22
+- Build fix: include ImageLoader.kt in build.sh sources.
+
 ## [0.3.1] - 2026-12-22
 - Article images now load (Fire TV + phone): Html.ImageGetter with
   async download, memory cache, downsampling, placeholder, hero image,
