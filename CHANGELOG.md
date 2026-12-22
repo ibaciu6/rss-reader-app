@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1] - 2026-12-22
+- Fix broken card layout: weighted text column inside vertical cards
+  inflated items to full screen (title/meta below the fold); card image
+  height bounded, title/meta capped. Compact fixed-height toolbar with
+  48dp icon buttons and ellipsised title.
+
 ## [0.4.0] - 2026-12-22
 - Tranche 1 reader features: card thumbnails/posters with Play/Trailer
   chips on movie cards; swipe right = mark read, left = star (D-pad
