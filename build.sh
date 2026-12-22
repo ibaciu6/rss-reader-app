@@ -39,6 +39,7 @@ echo "== kotlin =="
 "$KOTLINC" -classpath "$ANDROID_JAR" -jvm-target 17 \
   -d "$OUT/classes.jar" \
   app/src/main/java/ro/ibaciu/reader/FeedEngine.kt \
+  app/src/main/java/ro/ibaciu/reader/ImageLoader.kt \
   app/src/main/java/ro/ibaciu/reader/MainActivity.kt
 
 echo "== dex =="
