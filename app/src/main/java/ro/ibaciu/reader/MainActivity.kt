@@ -1,6 +1,7 @@
 package ro.ibaciu.reader
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
@@ -78,6 +79,39 @@ object PointerPolicy {
     }
 }
 
+/** Pure tranche-1 policies (layout, swipe, font, action links). */
+object LayoutPolicy {
+    val layouts = listOf("card", "list", "compact")
+    fun normalize(v: String?) = if (v in layouts) v!! else "card"
+    fun next(v: String) = layouts[(layouts.indexOf(normalize(v)) + 1) % layouts.size]
+    fun label(v: String) = normalize(v).replaceFirstChar { it.uppercase() }
+}
+object SwipePolicy {
+    // right = mark read, left = star; vertical-dominant = scroll/pull.
+    fun action(dx: Float, dy: Float, thresholdPx: Float): String? = when {
+        kotlin.math.abs(dx) < thresholdPx -> null
+        kotlin.math.abs(dx) < kotlin.math.abs(dy) * 1.5f -> null
+        dx > 0 -> "read"; else -> "star"
+    }
+    fun isPull(dy: Float, dx: Float, thresholdPx: Float) =
+        dy > thresholdPx && dy > kotlin.math.abs(dx) * 1.5f
+}
+object FontPolicy {
+    val sizes = listOf(14f, 16f, 17f, 19f, 21f, 24f)
+    fun clampIndex(i: Int) = i.coerceIn(0, sizes.lastIndex)
+    fun size(i: Int) = sizes[clampIndex(i)]
+}
+object ArticleLinks {
+    /** Play/Trailer hrefs generated into streaming feed bodies. */
+    fun find(html: String, label: String): String? =
+        Regex("""<a[^>]+href=["']([^"']+)["'][^>]*>(.*?)</a>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .findAll(html).firstOrNull {
+                it.groupValues[2].replace(Regex("<[^>]+>"), "").trim()
+                    .contains(label, ignoreCase = true)
+            }?.groupValues?.get(1)?.replace("&amp;", "&")
+}
+
 class MainActivity : Activity() {
     private lateinit var store: Store
     private var articles: List<Article> = emptyList()
@@ -94,6 +128,14 @@ class MainActivity : Activity() {
     private lateinit var articlePanel: ScrollView
     private val topButtons = mutableListOf<Button>()
     private var current: Article? = null
+    private val prefs by lazy { getSharedPreferences("reader", MODE_PRIVATE) }
+    private var layoutMode = "card"
+    private var unreadOnly = false
+    private var sortNewest = true
+    private var fontIndex = 2
+    private var refreshing = false
+    private lateinit var progress: ProgressBar
+    private lateinit var emptyView: TextView
 
     // D-pad selection. The ListView selector is drawn *behind* the
     // opaque card background, so the old selector-only highlight was
@@ -117,6 +159,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(this)
+        layoutMode = LayoutPolicy.normalize(prefs.getString("layout", "card"))
+        unreadOnly = prefs.getBoolean("unreadOnly", false)
+        sortNewest = prefs.getBoolean("sortNewest", true)
+        fontIndex = FontPolicy.clampIndex(prefs.getInt("fontIndex", 2))
         articles = store.all()
         setContentView(buildUi())
         render()
@@ -171,6 +217,7 @@ class MainActivity : Activity() {
         }
         top.addView(titleBar)
         if (isTv) top.addView(topButton("🖱") { enterPointerMode() })
+        top.addView(topButton("⚙") { showOptions() })
         top.addView(topButton("✓✓") { markAllRead() })
         top.addView(topButton("⟳") { refresh() })
         main.addView(top)
@@ -187,6 +234,11 @@ class MainActivity : Activity() {
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             })
         }
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true; visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(-1, dp(4))
+        }
+        main.addView(progress)
         main.addView(searchBox)
 
         status = TextView(this).apply {
@@ -219,6 +271,50 @@ class MainActivity : Activity() {
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             })
         }
+        emptyView = TextView(this).apply {
+            text = "No articles here. Pull down or tap ⟳ to refresh."
+            setTextColor(C.subtext); textSize = 16f; gravity = Gravity.CENTER
+            setPadding(dp(24), dp(48), dp(24), dp(48)); visibility = View.GONE
+        }
+        list.emptyView = emptyView
+        var downX = 0f; var downY = 0f
+        list.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y; false }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = ev.y - downY
+                    if (list.firstVisiblePosition == 0 &&
+                        (list.getChildAt(0)?.top ?: 0) >= 0 && dy > dp(24)
+                    ) status.text = if (SwipePolicy.isPull(dy, ev.x - downX, dp(90).toFloat()))
+                        "Release to refresh" else "Pull to refresh…"
+                    false
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = ev.x - downX; val dy = ev.y - downY
+                    val atTop = list.firstVisiblePosition == 0 &&
+                        (list.getChildAt(0)?.top ?: 0) >= 0
+                    when {
+                        atTop && SwipePolicy.isPull(dy, dx, dp(90).toFloat()) -> {
+                            refresh(); true
+                        }
+                        else -> {
+                            val act = SwipePolicy.action(dx, dy, dp(72).toFloat())
+                            val pos = list.pointToPosition(downX.toInt(), downY.toInt())
+                            if (act != null && pos != AdapterView.INVALID_POSITION) {
+                                selectedPos = pos
+                                val a = visible().getOrNull(pos)
+                                if (a != null) {
+                                    if (act == "read") markRead(a) else toggleStar(a)
+                                }
+                                true
+                            } else false
+                        }
+                    }
+                }
+                else -> false
+            }
+        }
+        main.addView(emptyView)
         main.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(main)
 
@@ -260,6 +356,9 @@ class MainActivity : Activity() {
             filter.startsWith("feed:") -> articles.filter { it.feedTitle == filter.drop(5) }
             else -> articles
         }
+        if (unreadOnly) v = v.filter { !it.read }
+        v = if (sortNewest) v.sortedByDescending { it.published }
+            else v.sortedBy { it.published }
         if (query.isNotBlank()) v = v.filter {
             it.title.contains(query, true) || it.feedTitle.contains(query, true) ||
                 FeedEngine.excerpt(it.bodyHtml, 500).contains(query, true)
@@ -286,8 +385,17 @@ class MainActivity : Activity() {
             list.setSelection(selectedPos)
         }
         val unread = articles.count { !it.read }
-        status.text = "${items.size} shown · $unread unread · ${articles.size} total" +
+        if (!refreshing) status.text =
+            "${items.size} shown · $unread unread · ${LayoutPolicy.label(layoutMode)}" +
+            (if (unreadOnly) " · unread only" else "") +
+            (if (sortNewest) " · newest" else " · oldest") +
             if (items.isNotEmpty()) " · ${selectedPos + 1}/${items.size}" else ""
+        emptyView.text = when {
+            articles.isEmpty() -> "No cached articles yet.\nPull down or tap ⟳ to refresh."
+            query.isNotBlank() -> "No matches for \"$query\"."
+            unreadOnly -> "All caught up — no unread articles here."
+            else -> "No articles here. Pull down or tap ⟳ to refresh."
+        }
         list.post { refreshSelectionHighlight() }
         buildNav()
     }
@@ -332,6 +440,41 @@ class MainActivity : Activity() {
         if (items.isEmpty()) return
         selectedPos = SelectionPolicy.clamp(selectedPos, items.size)
         openArticle(items[selectedPos])
+    }
+
+    private fun savePrefs() {
+        prefs.edit().putString("layout", layoutMode)
+            .putBoolean("unreadOnly", unreadOnly)
+            .putBoolean("sortNewest", sortNewest)
+            .putInt("fontIndex", fontIndex).apply()
+    }
+
+    /** Secondary view options, global/sticky across feeds. */
+    private fun showOptions() {
+        val items = arrayOf(
+            "Layout: ${LayoutPolicy.label(layoutMode)} (tap to change)",
+            "Unread only: ${if (unreadOnly) "on" else "off"}",
+            "Sort: ${if (sortNewest) "newest first" else "oldest first"}",
+            "Article font: ${FontPolicy.size(fontIndex).toInt()}sp (tap to enlarge)",
+        )
+        AlertDialog.Builder(this).setTitle("Options")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> layoutMode = LayoutPolicy.next(layoutMode)
+                    1 -> unreadOnly = !unreadOnly
+                    2 -> sortNewest = !sortNewest
+                    3 -> fontIndex = FontPolicy.clampIndex(
+                        if (fontIndex >= FontPolicy.sizes.lastIndex) 0 else fontIndex + 1)
+                }
+                savePrefs(); selectedPos = 0; render()
+                if (articlePanel.visibility == View.VISIBLE) current?.let { openArticle(it) }
+            }.setNegativeButton("Close", null).show()
+    }
+
+    private fun markRead(a: Article) {
+        if (!a.read) { a.read = true; store.setRead(a.id, true) }
+        Toast.makeText(this, "Marked read", Toast.LENGTH_SHORT).show()
+        render()
     }
 
     private fun toggleStar(a: Article) {
@@ -748,18 +891,26 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        if (refreshing) return
+        refreshing = true
+        progress.visibility = View.VISIBLE
         status.text = "Refreshing…"
         thread {
             try {
                 val feeds = FeedEngine.parseOpml(FeedEngine.fetch(FeedEngine.OPML_URL))
-                var n = 0
+                var n = 0; var done = 0
                 for (feed in feeds) {
+                    done++
+                    runOnUiThread {
+                        status.text = "Refreshing $done/${feeds.size} · ${feed.title}"
+                    }
                     try {
                         FeedEngine.parseFeed(feed, FeedEngine.fetch(feed.xmlUrl)).forEach { store.upsert(it); n++ }
                     } catch (_: Exception) { /* one bad feed must not stop refresh */ }
                 }
                 val all = store.all()
                 runOnUiThread {
+                    refreshing = false; progress.visibility = View.GONE
                     articles = all; render()
                     status.text = "Refreshed · $n items from ${feeds.size} feeds"
                     if (isTv && articlePanel.visibility != View.VISIBLE &&
@@ -768,7 +919,11 @@ class MainActivity : Activity() {
                     ) focusList()
                 }
             } catch (e: Exception) {
-                runOnUiThread { status.text = "Refresh failed: ${e.message}" }
+                runOnUiThread {
+                    refreshing = false; progress.visibility = View.GONE
+                    status.text = "Refresh failed: ${e.message} · showing cached"
+                    Toast.makeText(this@MainActivity, "Refresh failed", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -818,7 +973,37 @@ class MainActivity : Activity() {
         actions.addView(action("Open original") {
             if (a.link.isNotBlank()) startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(a.link)))
         })
-        col.addView(actions)
+        actions.addView(action("Share") {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, a.title)
+                putExtra(Intent.EXTRA_TEXT, "${a.title}\n${a.link}")
+            }, "Share article"))
+        })
+        actions.addView(action("A-") {
+            fontIndex = FontPolicy.clampIndex(fontIndex - 1); savePrefs(); openArticle(a)
+        })
+        actions.addView(action("A+") {
+            fontIndex = FontPolicy.clampIndex(fontIndex + 1); savePrefs(); openArticle(a)
+        })
+        actions.addView(action("‹ Prev") { stepArticle(-1) })
+        actions.addView(action("Next ›") { stepArticle(1) })
+        val actionsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false; addView(actions)
+        }
+        col.addView(actionsScroll)
+        val play = ArticleLinks.find(a.bodyHtml, "Play")
+        val trailer = ArticleLinks.find(a.bodyHtml, "Trailer")
+        if (play != null || trailer != null) {
+            val watch = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0)
+            }
+            play?.let { url -> watch.addView(action("▶ Play") {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }) }
+            trailer?.let { url -> watch.addView(action("Trailer") {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }) }
+            col.addView(watch)
+        }
         col.addView(TextView(this).apply {
             text = "${a.folder} · ${a.feedTitle}"; setTextColor(C.blue); textSize = 13f
             setPadding(0, dp(16), 0, dp(6))
@@ -844,7 +1029,7 @@ class MainActivity : Activity() {
             val maxW = (resources.displayMetrics.widthPixels - dp(36)).coerceAtLeast(dp(200))
             text = Html.fromHtml(a.bodyHtml, Html.FROM_HTML_MODE_COMPACT,
                 ImageLoader.getter(this, a.link, maxW), null)
-            setTextColor(C.text); textSize = 17f; setLineSpacing(0f, 1.35f)
+            setTextColor(C.text); textSize = FontPolicy.size(fontIndex); setLineSpacing(0f, 1.35f)
             movementMethod = android.text.method.LinkMovementMethod.getInstance()
         })
         articlePanel.removeAllViews(); articlePanel.addView(col)
@@ -860,28 +1045,76 @@ class MainActivity : Activity() {
         override fun getItemId(p: Int) = p.toLong()
         override fun getView(p: Int, convert: View?, parent: ViewGroup?): View {
             val a = items[p]
+            val compact = layoutMode == "compact"
+            val listMode = layoutMode == "list"
             val card = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = if (listMode) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
                 background = if (p == selectedPos) selectedCardBg() else rounded(C.surface)
-                setPadding(dp(14), dp(12), dp(14), dp(12))
+                setPadding(dp(if (compact) 10 else 14), dp(if (compact) 7 else 12),
+                    dp(if (compact) 10 else 14), dp(if (compact) 7 else 12))
                 layoutParams = AbsListView.LayoutParams(-1, -2)
             }
             val wrap = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL; setPadding(0, dp(5), 0, dp(5))
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(if (compact) 2 else 5), 0, dp(if (compact) 2 else 5))
             }
-            card.addView(TextView(this@MainActivity).apply {
+            // Thumbnail/poster (not in compact). Card: full-width hero;
+            // list: side thumb. Recycle-safe via ImageLoader tag check.
+            if (!compact && a.imageUrl.isNotBlank()) {
+                val iv = ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setBackgroundColor(C.mantle)
+                    layoutParams = if (listMode)
+                        LinearLayout.LayoutParams(dp(84), dp(84)).apply { rightMargin = dp(12) }
+                    else LinearLayout.LayoutParams(-1, dp(190)).apply { bottomMargin = dp(10) }
+                }
+                card.addView(iv); ImageLoader.into(iv, a.imageUrl, a.link)
+            }
+            val textCol = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            textCol.addView(TextView(this@MainActivity).apply {
                 val when_ = if (a.published > 0) DateUtils.getRelativeTimeSpanString(a.published) else ""
                 text = "${if (a.read) "" else "● "}${a.feedTitle} · $when_${if (a.starred) "  ★" else ""}"
                 setTextColor(if (a.read) C.overlay else C.green); textSize = 12f
             })
-            card.addView(TextView(this@MainActivity).apply {
-                text = a.title; setTextColor(if (a.read) C.subtext else C.text); textSize = 17f
+            textCol.addView(TextView(this@MainActivity).apply {
+                text = a.title; setTextColor(if (a.read) C.subtext else C.text)
+                textSize = if (compact) 15f else 17f
                 if (!a.read) setTypeface(null, Typeface.BOLD); setPadding(0, dp(4), 0, dp(4))
+                if (compact) maxLines = 2
             })
-            val ex = FeedEngine.excerpt(a.bodyHtml)
-            if (ex.isNotBlank()) card.addView(TextView(this@MainActivity).apply {
-                text = ex; setTextColor(C.subtext); textSize = 14f; maxLines = 3
-            })
+            if (!compact) {
+                val ex = FeedEngine.excerpt(a.bodyHtml)
+                if (ex.isNotBlank()) textCol.addView(TextView(this@MainActivity).apply {
+                    text = ex; setTextColor(C.subtext); textSize = 14f
+                    maxLines = if (listMode) 2 else 3
+                })
+                val play = ArticleLinks.find(a.bodyHtml, "Play")
+                val trailer = ArticleLinks.find(a.bodyHtml, "Trailer")
+                if (play != null || trailer != null) {
+                    val row = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0)
+                    }
+                    fun chip(label: String, url: String) = TextView(this@MainActivity).apply {
+                        text = label; setTextColor(C.base); textSize = 14f
+                        setTypeface(null, Typeface.BOLD)
+                        background = rounded(if (label.contains("Play")) C.green else C.mauve, 10)
+                        setPadding(dp(14), dp(8), dp(14), dp(8))
+                        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
+                        isFocusable = false
+                        setOnClickListener {
+                            selectedPos = p
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
+                    }
+                    play?.let { row.addView(chip("▶ Play", it)) }
+                    trailer?.let { row.addView(chip("Trailer", it)) }
+                    textCol.addView(row)
+                }
+            }
+            card.addView(textCol)
             wrap.addView(card); return wrap
         }
     }

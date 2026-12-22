@@ -18,7 +18,13 @@ key for every release — never lose/rotate it).
 - Feed list + folders come from rss-generator's `feeds.opml`; articles are
   fetched from each feed XML and cached in SQLite. Read/starred state is
   local and survives refresh (identity GUIDs). Gist sync is planned, off.
-- Long-press an article to star/unstar. ✓✓ marks the current view read.
+- Long-press an article to star/unstar, swipe right to mark read,
+  swipe left to star. ✓✓ marks the current view read. Pull down to
+  refresh (progress shown per feed).
+- ⚙ Options: Card/List/Compact layout (thumbnails/posters, Play and
+  Trailer chips on movie cards), unread-only, newest/oldest sort —
+  global and sticky across feeds. Article toolbar: star, share, open
+  original, A-/A+ font size (sticky), prev/next, Play/Trailer.
 - Fire TV remote: D-pad Up/Down jumps between articles (selected card
   has a mauve ring), OK opens, Left/MENU opens nav, hold MENU for the
   virtual pointer (OK taps, BACK exits). In an article D-pad scrolls

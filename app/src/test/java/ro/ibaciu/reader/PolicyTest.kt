@@ -39,5 +39,23 @@ fun main() {
     check(ImageUrlPolicy.resolve("data:image/png;base64,xx", "") == null)
     check(ImageUrlPolicy.resolve("", "https://example.com/") == null)
 
+    // Tranche 1: layout cycle, swipe, font, Play/Trailer links.
+    check(LayoutPolicy.next("card") == "list")
+    check(LayoutPolicy.next("compact") == "card")
+    check(LayoutPolicy.normalize("bogus") == "card")
+    check(SwipePolicy.action(200f, 10f, 72f) == "read")
+    check(SwipePolicy.action(-200f, 10f, 72f) == "star")
+    check(SwipePolicy.action(200f, 200f, 72f) == null)
+    check(SwipePolicy.action(30f, 0f, 72f) == null)
+    check(SwipePolicy.isPull(200f, 10f, 90f))
+    check(!SwipePolicy.isPull(200f, 200f, 90f))
+    check(FontPolicy.clampIndex(99) == FontPolicy.sizes.lastIndex)
+    check(FontPolicy.size(-1) == FontPolicy.sizes.first())
+    val html = "<a href=\"https://x/play?a=1&amp;b=2\">▶ Play</a> " +
+        "<a href='https://y/t'>Trailer</a>"
+    check(ArticleLinks.find(html, "Play") == "https://x/play?a=1&b=2")
+    check(ArticleLinks.find(html, "Trailer") == "https://y/t")
+    check(ArticleLinks.find(html, "Magnet") == null)
+
     println("policy tests OK")
 }
