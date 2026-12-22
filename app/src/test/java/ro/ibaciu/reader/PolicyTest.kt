@@ -104,5 +104,27 @@ fun main() {
     check(BgPolicy.normalize(2) == 0)
     check(TtsPolicy.speed(99) == 1.5f && TtsPolicy.speed(-1) == 0.75f)
 
+    // Tranche 3: tags, rules, saved-search scope, OPML export, cache.
+    check(LibraryPolicy.normalizeTag("  Tech News! ") == "tech-news")
+    check(LibraryPolicy.normalizeTag("AI") == "ai")
+    val starRule = Rule(1, "kotlin", "star", "")
+    check(LibraryPolicy.ruleMatches(starRule, "Kotlin 2.0", "", "Blog"))
+    check(LibraryPolicy.ruleMatches(starRule, "News", "about KOTLIN", "Blog"))
+    check(!LibraryPolicy.ruleMatches(starRule, "News", "other", "Blog"))
+    check(!LibraryPolicy.ruleMatches(Rule(2, "x", "mute", "", false), "x", "", ""))
+    check(LibraryPolicy.inScope("unread", false, false, "F", "Feed", emptySet()))
+    check(!LibraryPolicy.inScope("unread", true, false, "F", "Feed", emptySet()))
+    check(LibraryPolicy.inScope("folder:Tech", true, false, "Tech", "Feed", emptySet()))
+    check(LibraryPolicy.inScope("tag:ai", true, false, "F", "Feed", setOf("ai")))
+    check(!LibraryPolicy.inScope("tag:ai", true, false, "F", "Feed", setOf("ml")))
+    val opml = LibraryPolicy.buildOpml(listOf(
+        Feed("A & B", "Tech", "https://x/feed?a=1&b=2", "https://x/", 0),
+        Feed("C", "News", "https://y/rss", "", 1)))
+    check(opml.contains("A &amp; B") && opml.contains("a=1&amp;b=2"))
+    check(opml.contains("text=\"Tech\"") && opml.contains("text=\"News\""))
+    check(LibraryPolicy.nextCacheCap(16) == 32)
+    check(LibraryPolicy.nextCacheCap(128) == 16)
+    check(LibraryPolicy.normalizeQuote(" a\n  b ") == "a b")
+
     println("policy tests OK")
 }

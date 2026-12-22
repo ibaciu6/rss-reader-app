@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.9.0] - 2026-12-22
+- Tranche 3 (all, generic patterns): tags (article toolbar/long-press,
+  sidebar section with counts), saved searches (💾 by the search box,
+  scoped to current folder/feed/tag), highlights & notes (select text
+  or use excerpt, sidebar section, share export, long-press to delete).
+- Local keyword rules: auto-star / auto-tag / mute (hidden from
+  Unread, reversible, Undo) / notify, applied on refresh and in
+  background refresh. Muted view in the sidebar.
+- In-app feed management: add by URL (validated by fetch/parse),
+  rename, move to folder, reorder, delete. App DB is the source of
+  truth (seeded once from OPML); OPML export via share and explicit
+  re-sync from rss-generator OPML in Options.
+- Phone home-screen widget: unread count + latest titles, folder /
+  unread-only config (widget setup or Options); updates on refresh.
+- Image viewer: tap hero or 🖼 Image, pinch zoom + pan, share, save
+  to Pictures/RSS Reader (Android 10+).
+- Offline controls: image-cache cap (16/32/64/128MB), clear cache,
+  per-folder image prefetch. Backup export/import as local JSON
+  (read/starred/muted/tags/searches/highlights/rules/feeds/settings)
+  via share sheet / file picker. No account, no cloud.
+- DB migrated to v2 in place; read/starred state preserved.
+
 ## [0.6.0] - 2026-12-22
 - Tranche 2 (all): grouping by feed/date with collapsible headers;
   mark unread (long-press/article toolbar) and Undo for swipe-read,

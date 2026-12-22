@@ -12,12 +12,69 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-data class Feed(val title: String, val folder: String, val xmlUrl: String, val htmlUrl: String)
+data class Feed(val title: String, val folder: String, val xmlUrl: String,
+                val htmlUrl: String, val sortOrder: Int = 0)
 data class Article(
     val id: String, val feedTitle: String, val folder: String, val title: String,
     val link: String, val author: String, val published: Long, val bodyHtml: String,
-    val imageUrl: String, var read: Boolean = false, var starred: Boolean = false
+    val imageUrl: String, var read: Boolean = false, var starred: Boolean = false,
+    var muted: Boolean = false
 )
+data class SavedSearch(val name: String, val query: String, val scope: String)
+data class Highlight(val id: Long, val guid: String, val quote: String,
+                     val note: String, val color: String, val created: Long)
+data class Rule(val id: Long, val keyword: String, val action: String,
+                val value: String, val enabled: Boolean = true)
+
+/** Pure tranche-3 policies (tags, rules, saved searches, OPML export,
+ *  cache cap). Generic reader patterns, original implementation. */
+object LibraryPolicy {
+    fun normalizeTag(s: String): String =
+        s.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), "-")
+            .replace(Regex("[^a-z0-9\\-_]"), "").trim('-')
+    val ruleActions = listOf("star", "tag", "mute", "notify")
+    fun ruleMatches(rule: Rule, title: String, bodyText: String, feed: String): Boolean {
+        if (!rule.enabled || rule.keyword.isBlank()) return false
+        val k = rule.keyword.trim()
+        return title.contains(k, true) || bodyText.contains(k, true) ||
+            feed.contains(k, true)
+    }
+    /** Saved-search scope: all | unread | starred | folder:X | feed:X | tag:X */
+    fun inScope(scope: String, read: Boolean, starred: Boolean,
+                folder: String, feed: String, tags: Set<String>): Boolean = when {
+        scope == "unread" -> !read
+        scope == "starred" -> starred
+        scope.startsWith("folder:") -> folder == scope.drop(7)
+        scope.startsWith("feed:") -> feed == scope.drop(5)
+        scope.startsWith("tag:") -> scope.drop(4) in tags
+        else -> true
+    }
+    fun xmlEscape(s: String): String = s.replace("&", "&amp;")
+        .replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    fun buildOpml(feeds: List<Feed>): String {
+        val sb = StringBuilder()
+        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n")
+        sb.append("<head><title>RSS Reader subscriptions</title></head>\n<body>\n")
+        feeds.sortedWith(compareBy({ it.folder }, { it.sortOrder }, { it.title }))
+            .groupBy { it.folder }.forEach { (folder, fs) ->
+                sb.append("<outline text=\"${xmlEscape(folder)}\" title=\"${xmlEscape(folder)}\">\n")
+                fs.forEach { f ->
+                    sb.append("<outline type=\"rss\" text=\"${xmlEscape(f.title)}\" ")
+                    sb.append("title=\"${xmlEscape(f.title)}\" xmlUrl=\"${xmlEscape(f.xmlUrl)}\"")
+                    if (f.htmlUrl.isNotBlank())
+                        sb.append(" htmlUrl=\"${xmlEscape(f.htmlUrl)}\"")
+                    sb.append("/>\n")
+                }
+                sb.append("</outline>\n")
+            }
+        sb.append("</body>\n</opml>\n")
+        return sb.toString()
+    }
+    val cacheCapsMb = listOf(16, 32, 64, 128)
+    fun nextCacheCap(mb: Int): Int =
+        cacheCapsMb[(cacheCapsMb.indexOf(mb).let { if (it < 0) 0 else it } + 1) % cacheCapsMb.size]
+    fun normalizeQuote(s: String): String = s.replace(Regex("\\s+"), " ").trim().take(1000)
+}
 
 object FeedEngine {
     const val OPML_URL =
@@ -130,18 +187,38 @@ object FeedEngine {
     }
 }
 
-class Store(ctx: Context) : SQLiteOpenHelper(ctx, "reader.db", null, 1) {
+class Store(ctx: Context) : SQLiteOpenHelper(ctx, "reader.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE articles(id TEXT PRIMARY KEY, feed TEXT, folder TEXT, title TEXT,
                link TEXT, author TEXT, published INTEGER, body TEXT, image TEXT,
-               read INTEGER DEFAULT 0, starred INTEGER DEFAULT 0)"""
+               read INTEGER DEFAULT 0, starred INTEGER DEFAULT 0, muted INTEGER DEFAULT 0)"""
         )
+        createLibraryTables(db)
     }
-    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
+    private fun createLibraryTables(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS tags(guid TEXT, tag TEXT, PRIMARY KEY(guid,tag))")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS saved_searches(
+            name TEXT PRIMARY KEY, query TEXT, scope TEXT)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS highlights(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, quote TEXT,
+            note TEXT, color TEXT, created INTEGER)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS rules(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, keyword TEXT, action TEXT,
+            value TEXT, enabled INTEGER DEFAULT 1)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS feeds(
+            xmlUrl TEXT PRIMARY KEY, title TEXT, folder TEXT, htmlUrl TEXT,
+            sortOrder INTEGER DEFAULT 0)""")
+    }
+    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {
+        if (o < 2) {
+            try { db.execSQL("ALTER TABLE articles ADD COLUMN muted INTEGER DEFAULT 0") }
+            catch (_: Exception) { }
+            createLibraryTables(db)
+        }
+    }
 
     fun upsert(a: Article) {
-        // Preserve read/starred on refresh: INSERT OR IGNORE then update content fields.
         writableDatabase.insertWithOnConflict("articles", null, values(a), SQLiteDatabase.CONFLICT_IGNORE)
         writableDatabase.update("articles", values(a, contentOnly = true), "id=?", arrayOf(a.id))
     }
@@ -150,16 +227,21 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx, "reader.db", null, 1) {
         put("id", a.id); put("feed", a.feedTitle); put("folder", a.folder); put("title", a.title)
         put("link", a.link); put("author", a.author); put("published", a.published)
         put("body", a.bodyHtml); put("image", a.imageUrl)
-        if (!contentOnly) { put("read", if (a.read) 1 else 0); put("starred", if (a.starred) 1 else 0) }
+        if (!contentOnly) {
+            put("read", if (a.read) 1 else 0); put("starred", if (a.starred) 1 else 0)
+            put("muted", if (a.muted) 1 else 0)
+        }
     }
 
     fun all(): List<Article> {
         val out = mutableListOf<Article>()
         readableDatabase.query("articles", null, null, null, null, null, "published DESC").use { c ->
+            val mutedIdx = c.getColumnIndex("muted")
             while (c.moveToNext()) out += Article(
                 c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4),
                 c.getString(5) ?: "", c.getLong(6), c.getString(7) ?: "", c.getString(8) ?: "",
-                c.getInt(9) == 1, c.getInt(10) == 1
+                c.getInt(9) == 1, c.getInt(10) == 1,
+                mutedIdx >= 0 && c.getInt(mutedIdx) == 1
             )
         }
         return out
@@ -167,17 +249,19 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx, "reader.db", null, 1) {
 
     fun setRead(id: String, read: Boolean) = update(id, "read", read)
     fun setStarred(id: String, starred: Boolean) = update(id, "starred", starred)
+    fun setMuted(id: String, muted: Boolean) = update(id, "muted", muted)
     private fun update(id: String, col: String, v: Boolean) {
         writableDatabase.update("articles", ContentValues().apply { put(col, if (v) 1 else 0) }, "id=?", arrayOf(id))
     }
-    /** Batch-restore read/starred (Undo). */
-    fun setStates(states: Map<String, Pair<Boolean, Boolean>>) {
+    /** Batch-restore read/starred/muted (Undo). */
+    fun setStates(states: Map<String, Triple<Boolean, Boolean, Boolean>>) {
         val db = writableDatabase; db.beginTransaction()
         try {
             states.forEach { (id, rs) ->
                 db.update("articles", ContentValues().apply {
                     put("read", if (rs.first) 1 else 0)
                     put("starred", if (rs.second) 1 else 0)
+                    put("muted", if (rs.third) 1 else 0)
                 }, "id=?", arrayOf(id))
             }
             db.setTransactionSuccessful()
@@ -193,5 +277,108 @@ class Store(ctx: Context) : SQLiteOpenHelper(ctx, "reader.db", null, 1) {
         val db = writableDatabase; db.beginTransaction()
         try { ids.forEach { db.update("articles", ContentValues().apply { put("read", 1) }, "id=?", arrayOf(it)) }
             db.setTransactionSuccessful() } finally { db.endTransaction() }
+    }
+
+    // ---- Tags ----
+    fun tagsByGuid(): Map<String, Set<String>> {
+        val out = mutableMapOf<String, MutableSet<String>>()
+        readableDatabase.query("tags", null, null, null, null, null, "tag").use { c ->
+            while (c.moveToNext()) out.getOrPut(c.getString(0)) { mutableSetOf() } += c.getString(1)
+        }
+        return out
+    }
+    fun setTag(guid: String, tag: String, on: Boolean) {
+        val t = LibraryPolicy.normalizeTag(tag); if (t.isBlank()) return
+        if (on) writableDatabase.insertWithOnConflict("tags", null, ContentValues().apply {
+            put("guid", guid); put("tag", t) }, SQLiteDatabase.CONFLICT_IGNORE)
+        else writableDatabase.delete("tags", "guid=? AND tag=?", arrayOf(guid, t))
+    }
+
+    // ---- Saved searches ----
+    fun savedSearches(): List<SavedSearch> {
+        val out = mutableListOf<SavedSearch>()
+        readableDatabase.query("saved_searches", null, null, null, null, null, "name").use { c ->
+            while (c.moveToNext()) out += SavedSearch(
+                c.getString(0), c.getString(1) ?: "", c.getString(2) ?: "all")
+        }
+        return out
+    }
+    fun saveSearch(s: SavedSearch) {
+        writableDatabase.insertWithOnConflict("saved_searches", null, ContentValues().apply {
+            put("name", s.name); put("query", s.query); put("scope", s.scope)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+    fun deleteSearch(name: String) =
+        writableDatabase.delete("saved_searches", "name=?", arrayOf(name))
+
+    // ---- Highlights / notes ----
+    fun highlights(): List<Highlight> {
+        val out = mutableListOf<Highlight>()
+        readableDatabase.query("highlights", null, null, null, null, null, "created DESC").use { c ->
+            while (c.moveToNext()) out += Highlight(c.getLong(0), c.getString(1),
+                c.getString(2) ?: "", c.getString(3) ?: "", c.getString(4) ?: "yellow",
+                c.getLong(5))
+        }
+        return out
+    }
+    fun addHighlight(guid: String, quote: String, note: String, color: String = "yellow"): Long =
+        writableDatabase.insert("highlights", null, ContentValues().apply {
+            put("guid", guid); put("quote", LibraryPolicy.normalizeQuote(quote))
+            put("note", note.trim()); put("color", color)
+            put("created", System.currentTimeMillis())
+        })
+    fun deleteHighlight(id: Long) =
+        writableDatabase.delete("highlights", "id=?", arrayOf(id.toString()))
+
+    // ---- Rules ----
+    fun rules(): List<Rule> {
+        val out = mutableListOf<Rule>()
+        readableDatabase.query("rules", null, null, null, null, null, "id").use { c ->
+            while (c.moveToNext()) out += Rule(c.getLong(0), c.getString(1) ?: "",
+                c.getString(2) ?: "star", c.getString(3) ?: "", c.getInt(4) == 1)
+        }
+        return out
+    }
+    fun addRule(keyword: String, action: String, value: String): Long =
+        writableDatabase.insert("rules", null, ContentValues().apply {
+            put("keyword", keyword.trim()); put("action", action)
+            put("value", value.trim()); put("enabled", 1)
+        })
+    fun setRuleEnabled(id: Long, on: Boolean) {
+        writableDatabase.update("rules", ContentValues().apply {
+            put("enabled", if (on) 1 else 0) }, "id=?", arrayOf(id.toString()))
+    }
+    fun deleteRule(id: Long) =
+        writableDatabase.delete("rules", "id=?", arrayOf(id.toString()))
+
+    // ---- Feeds (app DB is source of truth; OPML export/import) ----
+    fun feeds(): List<Feed> {
+        val out = mutableListOf<Feed>()
+        readableDatabase.query("feeds", null, null, null, null, null,
+            "folder, sortOrder, title").use { c ->
+            while (c.moveToNext()) out += Feed(c.getString(1) ?: "", c.getString(2) ?: "Feeds",
+                c.getString(0), c.getString(3) ?: "", c.getInt(4))
+        }
+        return out
+    }
+    fun replaceFeeds(feeds: List<Feed>) {
+        val db = writableDatabase; db.beginTransaction()
+        try {
+            db.delete("feeds", null, null)
+            feeds.forEachIndexed { i, f -> db.insertWithOnConflict("feeds", null,
+                feedValues(f.copy(sortOrder = if (f.sortOrder == 0) i else f.sortOrder)),
+                SQLiteDatabase.CONFLICT_REPLACE) }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+    fun upsertFeed(f: Feed) {
+        writableDatabase.insertWithOnConflict("feeds", null, feedValues(f),
+            SQLiteDatabase.CONFLICT_REPLACE)
+    }
+    fun deleteFeed(xmlUrl: String) =
+        writableDatabase.delete("feeds", "xmlUrl=?", arrayOf(xmlUrl))
+    private fun feedValues(f: Feed) = ContentValues().apply {
+        put("xmlUrl", f.xmlUrl); put("title", f.title); put("folder", f.folder)
+        put("htmlUrl", f.htmlUrl); put("sortOrder", f.sortOrder)
     }
 }

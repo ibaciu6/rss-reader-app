@@ -15,10 +15,12 @@ key for every release — never lose/rotate it).
 
 ## How it works
 
-- Feed list + folders come from rss-generator's `feeds.opml`; articles are
+- Feed list + folders are seeded once from rss-generator's `feeds.opml`
+  into the app DB, then managed in-app (add by URL, rename, move,
+  reorder, delete; OPML export/re-sync in Options). Articles are
   fetched from each feed XML and cached in SQLite. Read/starred state is
-  local and survives refresh (identity GUIDs). Gist sync is planned, off.
-- Long-press an article to toggle read/unread, swipe right to mark
+  local and survives refresh (identity GUIDs).
+- Long-press an article for read/star/tag/highlight/mute, swipe right to mark
   read, swipe left to star. ✓✓ marks the current view read. Swipe,
   mark-all and scroll-marking show an Undo bar (5s). Pull down to
   refresh (progress shown per feed).
@@ -52,3 +54,13 @@ signing keystore, base64; never commit it).
 `bash build.sh` (aapt2/kotlinc/d8, expects `toolchain/`) or Gradle /
 Android Studio with the included Gradle files. Framework-only Kotlin,
 no AndroidX dependencies. Apache-2.0, see LICENSE.
+
+## Library, rules, widget (v0.9.0)
+
+- Tags, saved searches (💾 next to search, scoped), highlights/notes
+  with share export — sidebar sections with counts.
+- Keyword rules (auto-star/tag/mute/notify) applied on refresh;
+  muted articles hide from Unread and can be unmuted (Undo supported).
+- Home-screen widget (unread + latest, folder/unread config), image
+  viewer with pinch zoom/pan + save/share, offline image-cache cap /
+  clear / per-folder prefetch, and local JSON backup export/import.
