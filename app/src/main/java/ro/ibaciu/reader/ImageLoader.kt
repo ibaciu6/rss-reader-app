@@ -103,7 +103,9 @@ object ImageLoader {
 
     fun into(iv: ImageView, src: String?, base: String) {
         val url = ImageUrlPolicy.resolve(src, base) ?: run { iv.visibility = android.view.View.GONE; return }
+        iv.tag = url  // recycle guard: stale loads must not paint a reused cell
         fetch(url) { bmp ->
+            if (iv.tag != url) return@fetch
             if (bmp == null) iv.visibility = android.view.View.GONE
             else { iv.setImageBitmap(bmp); iv.visibility = android.view.View.VISIBLE }
         }

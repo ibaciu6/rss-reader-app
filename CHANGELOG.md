@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.0] - 2026-12-22
+- Tranche 1 reader features: card thumbnails/posters with Play/Trailer
+  chips on movie cards; swipe right = mark read, left = star (D-pad
+  equivalents kept); Card/List/Compact layout, unread-only and
+  newest/oldest sort in Options, all global/sticky; article toolbar
+  star/share/open original/A-/A+ font (sticky)/prev/next plus
+  Play/Trailer buttons; pull-to-refresh with per-feed progress and
+  empty/error states.
+
 ## [0.3.2] - 2026-12-22
 - Build fix: include ImageLoader.kt in build.sh sources.
 
