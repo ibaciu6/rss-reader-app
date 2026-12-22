@@ -40,6 +40,15 @@ object ImageLoader {
     }
     private val main = Handler(Looper.getMainLooper())
 
+    /** Offline controls: memory-cache cap + clear (Options). */
+    fun setCacheCapMb(mb: Int) { cache.resize(mb.coerceIn(4, 256) * 1024 * 1024) }
+    fun clearCache() { cache.evictAll() }
+    fun cacheSizeMb(): Int = cache.size() / (1024 * 1024)
+    fun prefetch(src: String?, base: String) {
+        val url = ImageUrlPolicy.resolve(src, base) ?: return
+        if (cache.get(url) == null) fetch(url) { }
+    }
+
     fun fetch(url: String, onDone: (Bitmap?) -> Unit) {
         cache.get(url)?.let { onDone(it); return }
         thread {

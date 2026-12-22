@@ -35,6 +35,16 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.graphics.Bitmap
+import android.provider.MediaStore
+import android.content.ContentValues
+import android.view.ScaleGestureDetector
+import android.widget.RemoteViews
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.concurrent.thread
 
 // Theme palette (mutable; ThemePolicy.apply swaps values, UI rebuilt).
@@ -258,7 +268,17 @@ class MainActivity : Activity() {
     private var ttsSpeedIndex = 1
     private val collapsedGroups = mutableSetOf<String>()
     private var selectedCol = 0
-    private var undoSnapshot: Map<String, Pair<Boolean, Boolean>>? = null
+    private var undoSnapshot: Map<String, Triple<Boolean, Boolean, Boolean>>? = null
+    // Tranche 3 library state (loaded from Store, refreshed on render paths).
+    private var tagsByGuid: Map<String, Set<String>> = emptyMap()
+    private var savedSearchList: List<SavedSearch> = emptyList()
+    private var highlightList: List<Highlight> = emptyList()
+    private var ruleList: List<Rule> = emptyList()
+    private var feedList: List<Feed> = emptyList()
+    private var cacheCapMb = 16
+    private lateinit var imagePanel: FrameLayout
+    private var imageUrlShown: String = ""
+    private var bodyTextView: TextView? = null
     private lateinit var undoBar: LinearLayout
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -302,8 +322,12 @@ class MainActivity : Activity() {
         bgUnmeteredOnly = prefs.getBoolean("bgUnmetered", false)
         ttsSpeedIndex = TtsPolicy.clampIndex(prefs.getInt("ttsSpeed", 1))
         collapsedGroups.addAll(prefs.getStringSet("collapsed", emptySet()) ?: emptySet())
+        cacheCapMb = prefs.getInt("cacheCapMb", 16)
+        ImageLoader.setCacheCapMb(cacheCapMb)
+        reloadLibrary()
         BgRefresh.schedule(this)
         articles = store.all()
+        handleOpenIntent(intent)
         setContentView(buildUi())
         render()
         focusList()
@@ -382,7 +406,16 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(-1, dp(4))
         }
         main.addView(progress)
-        main.addView(searchBox)
+        val searchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        searchBox.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            .apply { setMargins(dp(12), dp(10), dp(4), dp(4)) }
+        searchRow.addView(searchBox)
+        searchRow.addView(button("💾") { saveCurrentSearch() }.apply {
+            contentDescription = "Save search"
+            layoutParams = LinearLayout.LayoutParams(dp(52), dp(48))
+                .apply { setMargins(0, dp(10), dp(12), dp(4)) }
+        })
+        main.addView(searchRow)
 
         status = TextView(this).apply {
             setTextColor(C.subtext); textSize = 12f; setPadding(dp(14), dp(4), dp(14), dp(4))
@@ -403,9 +436,8 @@ class MainActivity : Activity() {
                 selectedPos = pos; selectedCol = 0; openSelected()
             }
             setOnItemLongClickListener { _, _, pos, _ ->
-                // Long-press toggles read/unread (star is swipe/star key).
                 selectedPos = pos
-                articleAtRow(pos)?.let { toggleRead(it) }
+                articleAtRow(pos)?.let { showArticleMenu(it) }
                 true
             }
             setOnScrollListener(object : AbsListView.OnScrollListener {
@@ -479,6 +511,11 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(-1, -1)
         }
         root.addView(articlePanel)
+        imagePanel = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK); visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        root.addView(imagePanel)
 
         // Nav above the article so MENU works from inside an article.
         navPanel = LinearLayout(this).apply {
@@ -522,12 +559,28 @@ class MainActivity : Activity() {
 
     private fun visible(): List<Article> {
         var v = when {
-            filter == "unread" -> articles.filter { !it.read }
+            filter == "unread" -> articles.filter { !it.read && !it.muted }
             filter == "starred" -> articles.filter { it.starred }
+            filter == "muted" -> articles.filter { it.muted }
+            filter == "highlights" -> articles.filter { a ->
+                highlightList.any { it.guid == a.id } }
             filter.startsWith("folder:") -> articles.filter { it.folder == filter.drop(7) }
             filter.startsWith("feed:") -> articles.filter { it.feedTitle == filter.drop(5) }
+            filter.startsWith("tag:") -> articles.filter {
+                filter.drop(4) in (tagsByGuid[it.id] ?: emptySet()) }
+            filter.startsWith("saved:") -> {
+                val saved = savedSearchList.firstOrNull { it.name == filter.drop(6) }
+                if (saved == null) articles else articles.filter { a ->
+                    LibraryPolicy.inScope(saved.scope, a.read, a.starred, a.folder,
+                        a.feedTitle, tagsByGuid[a.id] ?: emptySet()) &&
+                    (a.title.contains(saved.query, true) ||
+                        a.feedTitle.contains(saved.query, true) ||
+                        FeedEngine.excerpt(a.bodyHtml, 500).contains(saved.query, true))
+                }
+            }
             else -> articles
         }
+        if (filter != "muted" && filter != "all") v = v.filter { !it.muted || filter == "starred" }
         if (unreadOnly) v = v.filter { !it.read }
         v = if (sortNewest) v.sortedByDescending { it.published }
             else v.sortedBy { it.published }
@@ -586,8 +639,13 @@ class MainActivity : Activity() {
         titleBar.text = when {
             filter == "unread" -> "Unread"; filter == "all" -> "All articles"
             filter == "starred" -> "Starred"
+            filter == "muted" -> "Muted"
+            filter == "highlights" -> "Highlights"
             filter.startsWith("folder:") -> filter.drop(7)
-            filter.startsWith("feed:") -> filter.drop(5); else -> "Reader"
+            filter.startsWith("feed:") -> filter.drop(5)
+            filter.startsWith("tag:") -> "#${filter.drop(4)}"
+            filter.startsWith("saved:") -> "🔎 ${filter.drop(6)}"
+            else -> "Reader"
         }
         val items = visible()
         val displayRows = rows()
@@ -601,7 +659,7 @@ class MainActivity : Activity() {
             list.setItemChecked(selectedPos, true)
             list.setSelection(selectedPos)
         }
-        val unread = articles.count { !it.read }
+        val unread = articles.count { !it.read && !it.muted }
         if (!refreshing) status.text =
             "${items.size} shown · $unread unread · ${LayoutPolicy.label(layoutMode)}" +
             (if (unreadOnly) " · unread only" else "") +
@@ -708,7 +766,7 @@ class MainActivity : Activity() {
      *  restores the exact previous set, not just the last item. */
     private fun offerUndo(label: String, targets: List<Article>) {
         if (targets.isEmpty()) return
-        val fresh = targets.associate { it.id to (it.read to it.starred) }
+        val fresh = targets.associate { it.id to Triple(it.read, it.starred, it.muted) }
         // Merge into a still-visible snapshot so scroll-marking in
         // steps undoes the whole run, earliest state winning.
         undoSnapshot = if (undoBar.visibility == View.VISIBLE && undoSnapshot != null)
@@ -719,7 +777,8 @@ class MainActivity : Activity() {
         })
         undoBar.addView(button("Undo") {
             val snap = undoSnapshot ?: return@button
-            articles.forEach { a -> snap[a.id]?.let { (r, st) -> a.read = r; a.starred = st } }
+            articles.forEach { a -> snap[a.id]?.let { (r, st, m) ->
+                a.read = r; a.starred = st; a.muted = m } }
             store.setStates(snap)
             undoSnapshot = null; undoBar.visibility = View.GONE
             render()
@@ -750,6 +809,19 @@ class MainActivity : Activity() {
             "Background refresh: ${BgPolicy.label(bgHours)}",
             "Background on unmetered only: ${if (bgUnmeteredOnly) "on" else "off"}",
             "Notify folders: ${if (notify.isEmpty()) "none" else notify.joinToString()}",
+            "Rules (${ruleList.size})…",
+            "Manage feeds (${feedList.size})…",
+            "Add feed by URL…",
+            "Export OPML (share)",
+            "Sync feeds from rss-generator OPML",
+            "Export highlights (share)",
+            "Backup export (share JSON)",
+            "Backup import (file)…",
+            "Image cache: ${ImageLoader.cacheSizeMb()}MB / ${cacheCapMb}MB cap (tap: cap)",
+            "Clear image cache",
+            "Offline folders (prefetch images)…",
+            "Widget: ${prefs.getString("widgetFolder", "All") ?: "All"}" +
+                if (prefs.getBoolean("widgetUnreadOnly", true)) " · unread" else " · all",
         )
         AlertDialog.Builder(this).setTitle("Options")
             .setItems(items) { _, which ->
@@ -781,6 +853,28 @@ class MainActivity : Activity() {
                     9 -> { bgUnmeteredOnly = !bgUnmeteredOnly; savePrefs()
                         BgRefresh.schedule(this) }
                     10 -> { chooseNotifyFolders(); return@setItems }
+                    11 -> { showRules(); return@setItems }
+                    12 -> { showFeedManager(); return@setItems }
+                    13 -> { showAddFeed(); return@setItems }
+                    14 -> { shareText("subscriptions.opml",
+                        LibraryPolicy.buildOpml(feedList)); return@setItems }
+                    15 -> { syncOpml(); return@setItems }
+                    16 -> { exportHighlights(); return@setItems }
+                    17 -> { shareText("rss-reader-backup.json", backupJson())
+                        return@setItems }
+                    18 -> { importBackup(); return@setItems }
+                    19 -> {
+                        cacheCapMb = LibraryPolicy.nextCacheCap(cacheCapMb)
+                        ImageLoader.setCacheCapMb(cacheCapMb)
+                        prefs.edit().putInt("cacheCapMb", cacheCapMb).apply()
+                        Toast.makeText(this, "Cache cap ${cacheCapMb}MB",
+                            Toast.LENGTH_SHORT).show()
+                    }
+                    20 -> { ImageLoader.clearCache()
+                        Toast.makeText(this, "Image cache cleared",
+                            Toast.LENGTH_SHORT).show() }
+                    21 -> { chooseOfflineFolders(); return@setItems }
+                    22 -> { chooseWidgetConfig(); return@setItems }
                 }
                 savePrefs(); selectedPos = 0; selectedCol = 0; render()
                 if (articlePanel.visibility == View.VISIBLE) current?.let { openArticle(it) }
@@ -839,7 +933,7 @@ class MainActivity : Activity() {
         if (targets.isEmpty()) return
         offerUndo("Marked ${targets.size} read (scrolled)", targets)
         targets.forEach { it.read = true }
-        store.setStates(targets.associate { it.id to (true to it.starred) })
+        store.setStates(targets.associate { it.id to Triple(true, it.starred, it.muted) })
         adapter.notifyDataSetChanged()
     }
 
@@ -867,26 +961,64 @@ class MainActivity : Activity() {
             }
             navPanel.addView(tv)
         }
-        row("● Unread", articles.count { !it.read }, "unread", true)
+        row("● Unread", articles.count { !it.read && !it.muted }, "unread", true)
         row("All articles", articles.size, "all")
         row("★ Starred", articles.count { it.starred }, "starred")
+        row("✎ Highlights", highlightList.size, "highlights")
+        if (articles.any { it.muted })
+            row("🔇 Muted", articles.count { it.muted }, "muted")
         if (isTv) row("🖱 Pointer (hold MENU)", null, null) {
             navPanel.visibility = View.GONE; enterPointerMode()
         }
         val scroll = ScrollView(this); navScroll = scroll
         val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        articles.groupBy { it.folder }.toSortedMap().forEach { (folder, arts) ->
+        fun section(label: String) = TextView(this).apply {
+            text = label; setTextColor(C.blue); textSize = 15f
+            setTypeface(null, Typeface.BOLD); setPadding(dp(8), dp(16), dp(8), dp(6))
+        }
+        fun navItem(label: String, count: Int, f: String, indent: Int = 24) =
+            TextView(this).apply {
+                text = "$label   $count"
+                setTextColor(if (filter == f) C.mauve else C.subtext)
+                textSize = 14f; setPadding(dp(indent), dp(8), dp(8), dp(8))
+                isFocusable = true; isFocusableInTouchMode = false
+                background = focusableBg(C.mantle)
+                setOnClickListener { selectFilter(f) }
+            }
+        val allTags = tagsByGuid.values.flatten().groupingBy { it }.eachCount()
+        if (allTags.isNotEmpty()) {
+            inner.addView(section("Tags"))
+            allTags.toSortedMap().forEach { (tag, n) ->
+                inner.addView(navItem("#$tag", n, "tag:$tag")) }
+        }
+        if (savedSearchList.isNotEmpty()) {
+            inner.addView(section("Saved searches"))
+            savedSearchList.forEach { saved ->
+                inner.addView(navItem("🔎 ${saved.name}", 0, "saved:${saved.name}")
+                    .apply { text = "🔎 ${saved.name}" })
+            }
+        }
+        // Folders/feeds from the managed feed list (empty feeds show too),
+        // falling back to article folders before first OPML seed.
+        val folderArts = articles.groupBy { it.folder }
+        val folderNames = (feedList.map { it.folder } + folderArts.keys)
+            .distinct().sorted()
+        folderNames.forEach { folder ->
+            val arts = folderArts[folder] ?: emptyList()
             inner.addView(TextView(this).apply {
-                text = "$folder   ${arts.count { !it.read }}"
+                text = "$folder   ${arts.count { !it.read && !it.muted }}"
                 setTextColor(if (filter == "folder:$folder") C.mauve else C.blue)
                 textSize = 15f; setTypeface(null, Typeface.BOLD); setPadding(dp(8), dp(16), dp(8), dp(6))
                 isFocusable = true; isFocusableInTouchMode = false
                 background = focusableBg(C.mantle)
                 setOnClickListener { selectFilter("folder:$folder") }
             })
-            arts.groupBy { it.feedTitle }.toSortedMap().forEach { (feed, fa) ->
+            val feedNames = (feedList.filter { it.folder == folder }.map { it.title } +
+                arts.map { it.feedTitle }).distinct().sorted()
+            feedNames.forEach { feed ->
+                val fa = arts.filter { it.feedTitle == feed }
                 inner.addView(TextView(this).apply {
-                    text = "$feed   ${fa.count { !it.read }}"
+                    text = "$feed   ${fa.count { !it.read && !it.muted }}"
                     setTextColor(if (filter == "feed:$feed") C.mauve else C.subtext)
                     textSize = 14f; setPadding(dp(24), dp(8), dp(8), dp(8))
                     isFocusable = true; isFocusableInTouchMode = false
@@ -1083,12 +1215,14 @@ class MainActivity : Activity() {
      *  it and arms exit, so an immediate second BACK leaves. */
     private fun handleBack(): Boolean {
         val state = when {
+            imagePanel.visibility == View.VISIBLE -> "image"
             pointerMode -> "pointer"
             navPanel.visibility == View.VISIBLE -> "nav"
             articlePanel.visibility == View.VISIBLE -> "article"
             currentFocus === searchBox || query.isNotEmpty() -> "search"
             else -> "root"
         }
+        if (state == "image") { imagePanel.visibility = View.GONE; return true }
         when (BackPolicy.next(state, SystemClock.uptimeMillis() < backExitArmedUntil)) {
             "exitPointer" -> exitPointerMode()
             "closeNav" -> {
@@ -1340,7 +1474,12 @@ class MainActivity : Activity() {
         status.text = "Refreshing…"
         thread {
             try {
-                val feeds = FeedEngine.parseOpml(FeedEngine.fetch(FeedEngine.OPML_URL))
+                // App DB is source of truth; seed from OPML once.
+                var feeds = store.feeds()
+                if (feeds.isEmpty()) {
+                    feeds = FeedEngine.parseOpml(FeedEngine.fetch(FeedEngine.OPML_URL))
+                    store.replaceFeeds(feeds)
+                }
                 var n = 0; var done = 0
                 for (feed in feeds) {
                     done++
@@ -1351,10 +1490,15 @@ class MainActivity : Activity() {
                         FeedEngine.parseFeed(feed, FeedEngine.fetch(feed.xmlUrl)).forEach { store.upsert(it); n++ }
                     } catch (_: Exception) { /* one bad feed must not stop refresh */ }
                 }
+                applyRulesToStore()
                 val all = store.all()
+                val offline = prefs.getStringSet("offlineFolders", emptySet()) ?: emptySet()
+                if (offline.isNotEmpty()) all.filter { it.folder in offline }
+                    .take(200).forEach { ImageLoader.prefetch(it.imageUrl, it.link) }
                 runOnUiThread {
                     refreshing = false; progress.visibility = View.GONE
-                    articles = all; render()
+                    articles = all; reloadLibrary(); render()
+                    WidgetUpdater.update(this)
                     status.text = "Refreshed · $n items from ${feeds.size} feeds"
                     if (isTv && articlePanel.visibility != View.VISIBLE &&
                         navPanel.visibility != View.VISIBLE &&
@@ -1482,6 +1626,32 @@ class MainActivity : Activity() {
             }
             col.addView(row)
         }
+        val libraryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0)
+        }
+        libraryRow.addView(action("🏷 Tags", 1f) { showTagDialog(a) })
+        libraryRow.addView(action("✎ Highlight", 1.2f) { showHighlightDialog(a) })
+        if (a.imageUrl.isNotBlank())
+            libraryRow.addView(action("🖼 Image", 1f) { showImageViewer(a.imageUrl, a.link) })
+        col.addView(libraryRow)
+        val myTags = tagsByGuid[a.id] ?: emptySet()
+        if (myTags.isNotEmpty()) col.addView(TextView(this).apply {
+            text = myTags.sorted().joinToString("  ") { "#$it" }
+            setTextColor(C.mauve); textSize = 13f; setPadding(0, dp(8), 0, 0)
+        })
+        highlightList.filter { it.guid == a.id }.forEach { h ->
+            col.addView(TextView(this).apply {
+                text = "✎ “${h.quote}”" + if (h.note.isNotBlank()) "\nNote: ${h.note}" else ""
+                setTextColor(C.yellow); textSize = 14f
+                background = rounded(C.surface, 10)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+                    .apply { topMargin = dp(8) }
+                setOnLongClickListener {
+                    store.deleteHighlight(h.id); reloadLibrary(); openArticle(a); true
+                }
+            })
+        }
         col.addView(TextView(this).apply {
             text = "${a.folder} · ${a.feedTitle}"; setTextColor(C.blue); textSize = 13f
             setPadding(0, dp(16), 0, dp(6))
@@ -1505,6 +1675,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
                     .apply { bottomMargin = dp(14) }
             }
+            hero.setOnClickListener { showImageViewer(a.imageUrl, a.link) }
             col.addView(hero); ImageLoader.into(hero, a.imageUrl, a.link)
         }
         col.addView(TextView(this).apply {
@@ -1513,12 +1684,648 @@ class MainActivity : Activity() {
                 ImageLoader.getter(this, a.link, maxW), null)
             setTextColor(C.text); textSize = FontPolicy.size(fontIndex); setLineSpacing(0f, 1.35f)
             movementMethod = android.text.method.LinkMovementMethod.getInstance()
+            setTextIsSelectable(true)
+            bodyTextView = this
         })
         articlePanel.removeAllViews(); articlePanel.addView(col)
         articlePanel.visibility = View.VISIBLE; articlePanel.scrollTo(0, 0)
         articlePanel.bringToFront()
         if (pointerMode) cursorView.bringToFront()
         articlePanel.post { if (!pointerMode) articlePanel.requestFocus() }
+    }
+
+    // ------------------------------------------------------------------
+    // Tranche 3: library (tags/saved searches/highlights), rules,
+    // feed management, image viewer, offline, backup, widget config.
+    // Generic patterns, original implementation.
+    // ------------------------------------------------------------------
+    private fun reloadLibrary() {
+        tagsByGuid = store.tagsByGuid()
+        savedSearchList = store.savedSearches()
+        highlightList = store.highlights()
+        ruleList = store.rules()
+        feedList = store.feeds()
+    }
+
+    private fun handleOpenIntent(intent: Intent?) {
+        val guid = intent?.getStringExtra("openGuid") ?: return
+        articles.firstOrNull { it.id == guid }?.let { a ->
+            mainHandler.post { openArticle(a) }
+        }
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent); setIntent(intent); handleOpenIntent(intent)
+    }
+
+    private fun inputDialog(title: String, hint: String, initial: String = "",
+                            ok: String = "Save", onOk: (String) -> Unit) {
+        val input = EditText(this).apply {
+            this.hint = hint; setText(initial); setSelection(text.length)
+        }
+        AlertDialog.Builder(this).setTitle(title).setView(input)
+            .setPositiveButton(ok) { _, _ -> onOk(input.text.toString()) }
+            .setNegativeButton("Cancel", null).show()
+        input.requestFocus()
+    }
+
+    private fun showArticleMenu(a: Article) {
+        val items = arrayOf(
+            if (a.read) "Mark unread" else "Mark read",
+            if (a.starred) "Unstar" else "Star",
+            "🏷 Tags…", "✎ Highlight / note…",
+            if (a.muted) "Unmute" else "Mute",
+        )
+        AlertDialog.Builder(this).setTitle(a.title.take(60))
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> toggleRead(a)
+                    1 -> toggleStar(a)
+                    2 -> showTagDialog(a)
+                    3 -> showHighlightDialog(a)
+                    4 -> {
+                        offerUndo(if (a.muted) "Unmuted" else "Muted", listOf(a))
+                        a.muted = !a.muted; store.setMuted(a.id, a.muted); render()
+                    }
+                }
+            }.show()
+    }
+
+    private fun showTagDialog(a: Article) {
+        val existing = tagsByGuid.values.flatten().distinct().sorted()
+        val mine = (tagsByGuid[a.id] ?: emptySet()).toMutableSet()
+        val items = (existing + "＋ New tag…").toTypedArray()
+        val checked = existing.map { it in mine }.toBooleanArray() + false
+        AlertDialog.Builder(this).setTitle("Tags")
+            .setMultiChoiceItems(items, checked) { _, i, on ->
+                if (i < existing.size) {
+                    store.setTag(a.id, existing[i], on)
+                    if (on) mine.add(existing[i]) else mine.remove(existing[i])
+                }
+            }
+            .setPositiveButton("Done") { _, _ ->
+                reloadLibrary(); render()
+                if (current?.id == a.id &&
+                    articlePanel.visibility == View.VISIBLE) openArticle(a)
+            }
+            .setNeutralButton("New tag") { _, _ ->
+                inputDialog("New tag", "tag name") { name ->
+                    val t = LibraryPolicy.normalizeTag(name)
+                    if (t.isNotBlank()) {
+                        store.setTag(a.id, t, true); reloadLibrary(); render()
+                        if (current?.id == a.id &&
+                            articlePanel.visibility == View.VISIBLE) openArticle(a)
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showHighlightDialog(a: Article) {
+        val tv = bodyTextView
+        val selected = if (tv != null && current?.id == a.id &&
+            tv.selectionStart >= 0 && tv.selectionEnd > tv.selectionStart)
+            tv.text.substring(tv.selectionStart, tv.selectionEnd)
+        else FeedEngine.excerpt(a.bodyHtml, 240)
+        val quoteInput = EditText(this).apply {
+            hint = "Quote"; setText(selected); minLines = 2
+        }
+        val noteInput = EditText(this).apply { hint = "Note (optional)" }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(quoteInput); addView(noteInput)
+        }
+        AlertDialog.Builder(this).setTitle("Highlight / note").setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val q = LibraryPolicy.normalizeQuote(quoteInput.text.toString())
+                if (q.isNotBlank() || noteInput.text.isNotBlank()) {
+                    store.addHighlight(a.id, q, noteInput.text.toString())
+                    reloadLibrary(); render()
+                    if (current?.id == a.id &&
+                        articlePanel.visibility == View.VISIBLE) openArticle(a)
+                    Toast.makeText(this, "Highlight saved", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun saveCurrentSearch() {
+        if (query.isBlank()) {
+            Toast.makeText(this, "Type a search first, then 💾",
+                Toast.LENGTH_SHORT).show(); return
+        }
+        val scope = when {
+            filter.startsWith("folder:") || filter.startsWith("feed:") ||
+                filter.startsWith("tag:") -> filter
+            filter in listOf("unread", "starred") -> filter
+            else -> "all"
+        }
+        inputDialog("Save search", "Name", query) { name ->
+            if (name.isNotBlank()) {
+                store.saveSearch(SavedSearch(name.trim(), query, scope))
+                reloadLibrary(); render()
+                Toast.makeText(this, "Saved “${name.trim()}”",
+                    Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun exportHighlights() {
+        if (highlightList.isEmpty()) {
+            Toast.makeText(this, "No highlights yet", Toast.LENGTH_SHORT).show(); return
+        }
+        val byId = articles.associateBy { it.id }
+        val text = highlightList.joinToString("\n\n") { h ->
+            val a = byId[h.guid]
+            "“${h.quote}”" +
+                (if (h.note.isNotBlank()) "\nNote: ${h.note}" else "") +
+                (if (a != null) "\n— ${a.title}\n${a.link}" else "")
+        }
+        shareText("highlights.txt", text)
+    }
+
+    private fun shareText(name: String, text: String) {
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"; putExtra(Intent.EXTRA_SUBJECT, name)
+            putExtra(Intent.EXTRA_TEXT, text)
+        }, name))
+    }
+
+    // ---- Rules ----
+    private fun showRules() {
+        val labels = ruleList.map {
+            "${if (it.enabled) "●" else "○"} “${it.keyword}” → ${it.action}" +
+                if (it.value.isNotBlank()) " (${it.value})" else ""
+        } + listOf("＋ New rule…", "Apply rules now")
+        AlertDialog.Builder(this).setTitle("Rules (applied on refresh)")
+            .setItems(labels.toTypedArray()) { _, which ->
+                when {
+                    which < ruleList.size -> showRuleActions(ruleList[which])
+                    which == ruleList.size -> showNewRule()
+                    else -> {
+                        val n = applyRules(articles)
+                        reloadLibrary(); render()
+                        Toast.makeText(this, "Rules applied to $n articles",
+                            Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.setNegativeButton("Close", null).show()
+    }
+
+    private fun showRuleActions(rule: Rule) {
+        AlertDialog.Builder(this)
+            .setTitle("“${rule.keyword}” → ${rule.action}")
+            .setItems(arrayOf(if (rule.enabled) "Disable" else "Enable",
+                "Delete (unmutes nothing automatically)")) { _, which ->
+                if (which == 0) store.setRuleEnabled(rule.id, !rule.enabled)
+                else store.deleteRule(rule.id)
+                reloadLibrary(); showRules()
+            }.show()
+    }
+
+    private fun showNewRule() {
+        inputDialog("New rule", "Keyword in title/body/feed", ok = "Next") { keyword ->
+            if (keyword.isBlank()) return@inputDialog
+            val actions = arrayOf("★ Auto-star", "🏷 Auto-tag…",
+                "🔇 Mute (hide from Unread)", "🔔 Notify on refresh")
+            AlertDialog.Builder(this).setTitle("When “${keyword.trim()}” matches")
+                .setItems(actions) { _, which ->
+                    val action = LibraryPolicy.ruleActions[which]
+                    if (action == "tag") {
+                        inputDialog("Auto-tag", "tag name") { tag ->
+                            store.addRule(keyword, action,
+                                LibraryPolicy.normalizeTag(tag))
+                            reloadLibrary(); showRules()
+                        }
+                    } else {
+                        store.addRule(keyword, action, "")
+                        reloadLibrary(); showRules()
+                    }
+                }.show()
+        }
+    }
+
+    /** Apply enabled rules; returns changed count. Mute/star changes
+     *  are Undo-able when applied from the UI list. */
+    private fun applyRules(targets: List<Article>): Int {
+        if (ruleList.none { it.enabled }) return 0
+        var changed = 0
+        val undoTargets = mutableListOf<Article>()
+        targets.forEach { a ->
+            val body = FeedEngine.excerpt(a.bodyHtml, 800)
+            ruleList.filter { LibraryPolicy.ruleMatches(it, a.title, body, a.feedTitle) }
+                .forEach { rule ->
+                    when (rule.action) {
+                        "star" -> if (!a.starred) {
+                            undoTargets += a; a.starred = true
+                            store.setStarred(a.id, true); changed++ }
+                        "mute" -> if (!a.muted) {
+                            undoTargets += a; a.muted = true
+                            store.setMuted(a.id, true); changed++ }
+                        "tag" -> if (rule.value.isNotBlank() &&
+                            rule.value !in (tagsByGuid[a.id] ?: emptySet())) {
+                            store.setTag(a.id, rule.value, true); changed++ }
+                        "notify" -> { /* counted in background refresh */ }
+                    }
+                }
+        }
+        if (undoTargets.isNotEmpty())
+            offerUndo("Rules changed ${undoTargets.size}", undoTargets.distinct())
+        reloadLibrary()
+        return changed
+    }
+
+    private fun applyRulesToStore() {
+        // Background-safe variant used after refresh (no Undo UI).
+        val rules = store.rules().filter { it.enabled }
+        if (rules.isEmpty()) return
+        val tags = store.tagsByGuid()
+        store.all().forEach { a ->
+            val body = FeedEngine.excerpt(a.bodyHtml, 800)
+            rules.filter { LibraryPolicy.ruleMatches(it, a.title, body, a.feedTitle) }
+                .forEach { rule ->
+                    when (rule.action) {
+                        "star" -> if (!a.starred) store.setStarred(a.id, true)
+                        "mute" -> if (!a.muted) store.setMuted(a.id, true)
+                        "tag" -> if (rule.value.isNotBlank() &&
+                            rule.value !in (tags[a.id] ?: emptySet()))
+                            store.setTag(a.id, rule.value, true)
+                    }
+                }
+        }
+    }
+
+    // ---- Feed management ----
+    private fun showFeedManager() {
+        if (feedList.isEmpty()) {
+            Toast.makeText(this, "Refresh once to seed feeds from OPML",
+                Toast.LENGTH_SHORT).show(); return
+        }
+        val labels = feedList.map { "${it.folder} / ${it.title}" }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Feeds (tap to edit)")
+            .setItems(labels) { _, which -> showFeedActions(feedList[which]) }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private fun showFeedActions(feed: Feed) {
+        AlertDialog.Builder(this).setTitle(feed.title)
+            .setItems(arrayOf("Rename…", "Move to folder…", "Move up",
+                "Move down", "Delete feed")) { _, which ->
+                when (which) {
+                    0 -> inputDialog("Rename feed", "Title", feed.title) { name ->
+                        if (name.isNotBlank()) {
+                            store.upsertFeed(feed.copy(title = name.trim()))
+                            reloadLibrary(); render(); showFeedManager() } }
+                    1 -> inputDialog("Move to folder", "Folder", feed.folder) { folder ->
+                        if (folder.isNotBlank()) {
+                            store.upsertFeed(feed.copy(folder = folder.trim()))
+                            reloadLibrary(); render(); showFeedManager() } }
+                    2, 3 -> {
+                        val sorted = feedList.sortedWith(
+                            compareBy({ it.folder }, { it.sortOrder }, { it.title }))
+                            .toMutableList()
+                        val i = sorted.indexOfFirst { it.xmlUrl == feed.xmlUrl }
+                        val j = if (which == 2) i - 1 else i + 1
+                        if (i >= 0 && j in sorted.indices) {
+                            val tmp = sorted[i]; sorted[i] = sorted[j]; sorted[j] = tmp
+                            store.replaceFeeds(sorted.mapIndexed { idx, f ->
+                                f.copy(sortOrder = idx) })
+                            reloadLibrary(); render()
+                        }
+                        showFeedManager()
+                    }
+                    4 -> AlertDialog.Builder(this)
+                        .setTitle("Delete “${feed.title}”?")
+                        .setMessage("Cached articles stay; it stops refreshing. " +
+                            "Sync from OPML can bring it back.")
+                        .setPositiveButton("Delete") { _, _ ->
+                            store.deleteFeed(feed.xmlUrl)
+                            reloadLibrary(); render(); showFeedManager() }
+                        .setNegativeButton("Cancel", null).show()
+                }
+            }.show()
+    }
+
+    private fun showAddFeed() {
+        val urlInput = EditText(this).apply { hint = "Feed URL (https://…)" }
+        val folderInput = EditText(this).apply {
+            hint = "Folder"; setText("Feeds") }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(urlInput); addView(folderInput)
+        }
+        AlertDialog.Builder(this).setTitle("Add feed").setView(box)
+            .setPositiveButton("Validate & add") { _, _ ->
+                val url = urlInput.text.toString().trim()
+                val folder = folderInput.text.toString().trim().ifBlank { "Feeds" }
+                if (!url.startsWith("http")) {
+                    Toast.makeText(this, "Enter an http(s) feed URL",
+                        Toast.LENGTH_SHORT).show(); return@setPositiveButton
+                }
+                status.text = "Validating feed…"
+                thread {
+                    try {
+                        val xml = FeedEngine.fetch(url)
+                        val probe = Feed("New feed", folder, url, "")
+                        val items = FeedEngine.parseFeed(probe, xml)
+                        val title = Regex("<title[^>]*>(.*?)</title>",
+                            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                            .find(xml)?.groupValues?.get(1)
+                            ?.let { FeedEngine.stripTags(it).trim() }
+                            ?.ifBlank { null } ?: url
+                        val feed = Feed(title, folder, url, "",
+                            (feedList.maxOfOrNull { it.sortOrder } ?: 0) + 1)
+                        store.upsertFeed(feed)
+                        items.forEach { store.upsert(it.copy(
+                            feedTitle = title, folder = folder)) }
+                        runOnUiThread {
+                            articles = store.all(); reloadLibrary(); render()
+                            status.text = "Added $title · ${items.size} items"
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            status.text = "Feed validation failed: ${e.message}"
+                            Toast.makeText(this, "Could not fetch/parse that feed",
+                                Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun syncOpml() {
+        AlertDialog.Builder(this).setTitle("Sync feeds from OPML?")
+            .setMessage("Replaces the managed feed list with rss-generator's " +
+                "feeds.opml. Local renames/moves/deletes are lost.")
+            .setPositiveButton("Sync") { _, _ ->
+                thread {
+                    try {
+                        val feeds = FeedEngine.parseOpml(
+                            FeedEngine.fetch(FeedEngine.OPML_URL))
+                        store.replaceFeeds(feeds)
+                        runOnUiThread {
+                            reloadLibrary(); render()
+                            status.text = "Synced ${feeds.size} feeds from OPML"
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread { status.text = "OPML sync failed: ${e.message}" }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    // ---- Image viewer (zoom/pan, save/share) ----
+    private fun showImageViewer(src: String, base: String) {
+        val url = ImageUrlPolicy.resolve(src, base) ?: return
+        imageUrlShown = url
+        imagePanel.removeAllViews()
+        val iv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.MATRIX
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        var scale = 1f; var tx = 0f; var ty = 0f
+        fun applyMatrix() {
+            iv.imageMatrix = android.graphics.Matrix().apply {
+                postScale(scale, scale); postTranslate(tx, ty) }
+        }
+        val detector = ScaleGestureDetector(this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(d: ScaleGestureDetector): Boolean {
+                    scale = (scale * d.scaleFactor).coerceIn(0.5f, 6f)
+                    applyMatrix(); return true
+                }
+            })
+        var lastX = 0f; var lastY = 0f
+        iv.setOnTouchListener { _, ev ->
+            detector.onTouchEvent(ev)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { lastX = ev.x; lastY = ev.y }
+                MotionEvent.ACTION_MOVE -> if (ev.pointerCount == 1) {
+                    tx += ev.x - lastX; ty += ev.y - lastY
+                    lastX = ev.x; lastY = ev.y; applyMatrix()
+                }
+            }
+            true
+        }
+        imagePanel.addView(iv)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
+            setPadding(dp(12), dp(12), dp(12), dp(20))
+        }
+        bar.addView(button("← Close") { imagePanel.visibility = View.GONE }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f) })
+        bar.addView(button("⤴ Share") { shareText("Image", url) }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f) })
+        bar.addView(button("⬇ Save") { saveImage(url) }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f) })
+        imagePanel.addView(bar)
+        imagePanel.visibility = View.VISIBLE; imagePanel.bringToFront()
+        if (pointerMode) cursorView.bringToFront()
+        ImageLoader.fetch(url) { bmp ->
+            if (bmp == null) {
+                Toast.makeText(this, "Image failed to load", Toast.LENGTH_SHORT).show()
+                imagePanel.visibility = View.GONE
+            } else {
+                iv.setImageBitmap(bmp)
+                iv.post {
+                    val fit = minOf(iv.width.toFloat() / bmp.width,
+                        iv.height.toFloat() / bmp.height)
+                    scale = fit
+                    tx = (iv.width - bmp.width * fit) / 2
+                    ty = (iv.height - bmp.height * fit) / 2
+                    applyMatrix()
+                }
+            }
+        }
+    }
+
+    private fun saveImage(url: String) {
+        ImageLoader.fetch(url) { bmp ->
+            if (bmp == null) {
+                Toast.makeText(this, "Nothing to save", Toast.LENGTH_SHORT).show()
+                return@fetch
+            }
+            thread {
+                var ok = false
+                try {
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Images.Media.DISPLAY_NAME,
+                                "rss-reader-${System.currentTimeMillis()}.jpg")
+                            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                            put(MediaStore.Images.Media.RELATIVE_PATH,
+                                "Pictures/RSS Reader")
+                        }
+                        val uri = contentResolver.insert(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        if (uri != null) contentResolver.openOutputStream(uri)?.use {
+                            ok = bmp.compress(Bitmap.CompressFormat.JPEG, 92, it)
+                        }
+                    }
+                } catch (_: Exception) { }
+                runOnUiThread {
+                    Toast.makeText(this,
+                        if (ok) "Saved to Pictures/RSS Reader"
+                        else "Save needs Android 10+; use Share instead",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    // ---- Offline / widget config ----
+    private fun chooseOfflineFolders() {
+        val folders = (feedList.map { it.folder } + articles.map { it.folder })
+            .distinct().sorted()
+        val chosen = (prefs.getStringSet("offlineFolders", emptySet())
+            ?: emptySet()).toMutableSet()
+        val checked = folders.map { it in chosen }.toBooleanArray()
+        AlertDialog.Builder(this).setTitle("Offline: prefetch images for")
+            .setMultiChoiceItems(folders.toTypedArray(), checked) { _, i, on ->
+                if (on) chosen.add(folders[i]) else chosen.remove(folders[i])
+            }
+            .setPositiveButton("Save") { _, _ ->
+                prefs.edit().putStringSet("offlineFolders", chosen).apply()
+                articles.filter { it.folder in chosen }.take(200)
+                    .forEach { ImageLoader.prefetch(it.imageUrl, it.link) }
+                Toast.makeText(this, "Prefetching ${chosen.size} folder(s)",
+                    Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun chooseWidgetConfig() {
+        val folders = listOf("All") + feedList.map { it.folder }.distinct().sorted()
+        AlertDialog.Builder(this).setTitle("Widget folder")
+            .setItems(folders.toTypedArray()) { _, which ->
+                val unreadOnly = prefs.getBoolean("widgetUnreadOnly", true)
+                AlertDialog.Builder(this).setTitle("Widget shows")
+                    .setItems(arrayOf("Unread only", "All articles")) { _, w2 ->
+                        prefs.edit().putString("widgetFolder", folders[which])
+                            .putBoolean("widgetUnreadOnly", w2 == 0).apply()
+                        WidgetUpdater.update(this)
+                        Toast.makeText(this,
+                            "Widget: ${folders[which]} · " +
+                                if (w2 == 0) "unread" else "all",
+                            Toast.LENGTH_SHORT).show()
+                    }.show()
+                @Suppress("UNUSED_EXPRESSION") unreadOnly
+            }.show()
+    }
+
+    // ---- Backup / restore (local JSON, share + file picker) ----
+    private fun backupJson(): String {
+        val root = JSONObject()
+        root.put("app", "rss-reader"); root.put("version", 1)
+        root.put("read", JSONArray(articles.filter { it.read }.map { it.id }))
+        root.put("starred", JSONArray(articles.filter { it.starred }.map { it.id }))
+        root.put("muted", JSONArray(articles.filter { it.muted }.map { it.id }))
+        root.put("tags", JSONArray().apply {
+            tagsByGuid.forEach { (guid, tags) -> tags.forEach { tag ->
+                put(JSONObject().put("guid", guid).put("tag", tag)) } }
+        })
+        root.put("savedSearches", JSONArray().apply {
+            savedSearchList.forEach { put(JSONObject().put("name", it.name)
+                .put("query", it.query).put("scope", it.scope)) }
+        })
+        root.put("highlights", JSONArray().apply {
+            highlightList.forEach { put(JSONObject().put("guid", it.guid)
+                .put("quote", it.quote).put("note", it.note)
+                .put("color", it.color)) }
+        })
+        root.put("rules", JSONArray().apply {
+            ruleList.forEach { put(JSONObject().put("keyword", it.keyword)
+                .put("action", it.action).put("value", it.value)
+                .put("enabled", it.enabled)) }
+        })
+        root.put("feeds", JSONArray().apply {
+            feedList.forEach { put(JSONObject().put("title", it.title)
+                .put("folder", it.folder).put("xmlUrl", it.xmlUrl)
+                .put("htmlUrl", it.htmlUrl).put("sortOrder", it.sortOrder)) }
+        })
+        root.put("settings", JSONObject()
+            .put("layout", layoutMode).put("theme", themeName)
+            .put("group", groupMode).put("unreadOnly", unreadOnly)
+            .put("sortNewest", sortNewest).put("fontIndex", fontIndex)
+            .put("scrollMarksRead", scrollMarksRead)
+            .put("bgHours", bgHours).put("cacheCapMb", cacheCapMb))
+        return root.toString(2)
+    }
+
+    private fun importBackup() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            }, 41)
+        } catch (_: Exception) {
+            Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 41 || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        thread {
+            try {
+                val text = contentResolver.openInputStream(uri)
+                    ?.bufferedReader()?.use { it.readText() } ?: ""
+                val root = JSONObject(text)
+                fun ids(key: String): List<String> {
+                    val arr = root.optJSONArray(key) ?: return emptyList()
+                    return (0 until arr.length()).map { arr.optString(it) }
+                }
+                ids("read").forEach { store.setRead(it, true) }
+                ids("starred").forEach { store.setStarred(it, true) }
+                ids("muted").forEach { store.setMuted(it, true) }
+                root.optJSONArray("tags")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let {
+                        store.setTag(it.optString("guid"), it.optString("tag"), true) }
+                }
+                root.optJSONArray("savedSearches")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let {
+                        store.saveSearch(SavedSearch(it.optString("name"),
+                            it.optString("query"), it.optString("scope", "all"))) }
+                }
+                root.optJSONArray("highlights")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let {
+                        store.addHighlight(it.optString("guid"),
+                            it.optString("quote"), it.optString("note"),
+                            it.optString("color", "yellow")) }
+                }
+                root.optJSONArray("rules")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let {
+                        val id = store.addRule(it.optString("keyword"),
+                            it.optString("action", "star"), it.optString("value"))
+                        store.setRuleEnabled(id, it.optBoolean("enabled", true)) }
+                }
+                root.optJSONArray("feeds")?.let { arr ->
+                    val feeds = (0 until arr.length()).mapNotNull { i ->
+                        arr.optJSONObject(i)?.let {
+                            Feed(it.optString("title"), it.optString("folder", "Feeds"),
+                                it.optString("xmlUrl"), it.optString("htmlUrl"),
+                                it.optInt("sortOrder", i))
+                        }
+                    }.filter { it.xmlUrl.isNotBlank() }
+                    if (feeds.isNotEmpty()) store.replaceFeeds(feeds)
+                }
+                runOnUiThread {
+                    articles = store.all(); reloadLibrary(); render()
+                    WidgetUpdater.update(this)
+                    Toast.makeText(this, "Backup imported", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Import failed: ${e.message}",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     inner class ArticleAdapter(var rows: List<Row>) : BaseAdapter() {
@@ -1609,7 +2416,7 @@ class MainActivity : Activity() {
                 val when_ = if (a.published > 0)
                     DateUtils.getRelativeTimeSpanString(a.published) else ""
                 text = "${if (a.read) "" else "● "}${a.feedTitle} · $when_" +
-                    if (a.starred) "  ★" else ""
+                    if (a.starred) "  ★" else "" + (tagsByGuid[a.id]?.firstOrNull()?.let { "  #$it" } ?: "")
                 setTextColor(if (a.read) C.overlay else C.green); textSize = 12f
                 isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
             })
@@ -1707,13 +2514,41 @@ class RefreshReceiver : BroadcastReceiver() {
                 val notifyFolders = prefs.getStringSet("notifyFolders", emptySet())
                     ?: emptySet()
                 var fresh = 0
-                val feeds = FeedEngine.parseOpml(FeedEngine.fetch(FeedEngine.OPML_URL))
+                var feeds = store.feeds()
+                if (feeds.isEmpty()) {
+                    feeds = FeedEngine.parseOpml(FeedEngine.fetch(FeedEngine.OPML_URL))
+                    store.replaceFeeds(feeds)
+                }
+                val notifyRules = store.rules().filter {
+                    it.enabled && it.action == "notify" }
                 for (feed in feeds) try {
                     FeedEngine.parseFeed(feed, FeedEngine.fetch(feed.xmlUrl)).forEach { a ->
-                        if (a.id !in before && a.folder in notifyFolders) fresh++
+                        if (a.id !in before && (a.folder in notifyFolders ||
+                            notifyRules.any { LibraryPolicy.ruleMatches(it, a.title,
+                                FeedEngine.excerpt(a.bodyHtml, 800), a.feedTitle) }))
+                            fresh++
                         store.upsert(a)
                     }
                 } catch (_: Exception) { /* one bad feed must not stop refresh */ }
+                // Apply star/tag/mute rules to the refreshed set.
+                val rules = store.rules().filter { it.enabled }
+                if (rules.isNotEmpty()) {
+                    val tags = store.tagsByGuid()
+                    store.all().forEach { a ->
+                        rules.filter { LibraryPolicy.ruleMatches(it, a.title,
+                            FeedEngine.excerpt(a.bodyHtml, 800), a.feedTitle) }
+                            .forEach { rule ->
+                                when (rule.action) {
+                                    "star" -> if (!a.starred) store.setStarred(a.id, true)
+                                    "mute" -> if (!a.muted) store.setMuted(a.id, true)
+                                    "tag" -> if (rule.value.isNotBlank() &&
+                                        rule.value !in (tags[a.id] ?: emptySet()))
+                                        store.setTag(a.id, rule.value, true)
+                                }
+                            }
+                    }
+                }
+                WidgetUpdater.update(context)
                 if (fresh > 0) notify(context, fresh)
             } catch (_: Exception) { /* quiet: next alarm retries */ }
             finally { pending.finish() }
@@ -1734,5 +2569,83 @@ class RefreshReceiver : BroadcastReceiver() {
             .setContentText("$count new article${if (count == 1) "" else "s"}")
             .setContentIntent(open).setAutoCancel(true).build()
         try { nm.notify(1001, n) } catch (_: SecurityException) { }
+    }
+}
+
+/** Home-screen widget (phone): unread count + latest titles for the
+ *  configured folder; tap opens the reader. Fire TV has no widgets. */
+object WidgetUpdater {
+    fun update(ctx: Context) {
+        try {
+            val mgr = AppWidgetManager.getInstance(ctx)
+            val ids = mgr.getAppWidgetIds(
+                ComponentName(ctx, ReaderWidgetProvider::class.java))
+            if (ids.isNotEmpty()) ReaderWidgetProvider().onUpdate(ctx, mgr, ids)
+        } catch (_: Exception) { }
+    }
+    fun views(ctx: Context): RemoteViews {
+        val prefs = ctx.getSharedPreferences("reader", Context.MODE_PRIVATE)
+        val folder = prefs.getString("widgetFolder", "All") ?: "All"
+        val unreadOnly = prefs.getBoolean("widgetUnreadOnly", true)
+        val store = Store(ctx)
+        var items = store.all().filter { !it.muted }
+        if (folder != "All") items = items.filter { it.folder == folder }
+        val unread = items.count { !it.read }
+        if (unreadOnly) items = items.filter { !it.read }
+        // Resource ids by name: the manual kotlinc build has no R class.
+        fun id(name: String, type: String) =
+            ctx.resources.getIdentifier(name, type, ctx.packageName)
+        val views = RemoteViews(ctx.packageName, id("widget_reader", "layout"))
+        views.setTextViewText(id("widget_title", "id"),
+            "RSS Reader · $unread unread" + if (folder != "All") " · $folder" else "")
+        val latest = items.take(3)
+        views.setTextViewText(id("widget_items", "id"),
+            if (latest.isEmpty()) "All caught up"
+            else latest.joinToString("\n") { "• ${it.title}" })
+        val open = PendingIntent.getActivity(ctx, 5,
+            Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        views.setOnClickPendingIntent(id("widget_root", "id"), open)
+        return views
+    }
+}
+
+class ReaderWidgetProvider : AppWidgetProvider() {
+    override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+        val views = WidgetUpdater.views(ctx)
+        ids.forEach { mgr.updateAppWidget(it, views) }
+    }
+}
+
+/** Widget config: folder + unread-only, same prefs as Options. */
+class WidgetConfigActivity : Activity() {
+    private var widgetId = AppWidgetManager.INVALID_APPWIDGET_ID
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setResult(RESULT_CANCELED)
+        widgetId = intent.extras?.getInt(AppWidgetManager.EXTRA_APPWIDGET_ID,
+            AppWidgetManager.INVALID_APPWIDGET_ID)
+            ?: AppWidgetManager.INVALID_APPWIDGET_ID
+        val prefs = getSharedPreferences("reader", MODE_PRIVATE)
+        val folders = listOf("All") + Store(this).feeds().map { it.folder }
+            .distinct().sorted()
+        AlertDialog.Builder(this).setTitle("Widget folder")
+            .setItems(folders.toTypedArray()) { _, which ->
+                AlertDialog.Builder(this).setTitle("Widget shows")
+                    .setItems(arrayOf("Unread only", "All articles")) { _, w2 ->
+                        prefs.edit().putString("widgetFolder", folders[which])
+                            .putBoolean("widgetUnreadOnly", w2 == 0).apply()
+                        if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                            AppWidgetManager.getInstance(this)
+                                .updateAppWidget(widgetId, WidgetUpdater.views(this))
+                            setResult(RESULT_OK, Intent().putExtra(
+                                AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId))
+                        }
+                        finish()
+                    }
+                    .setOnCancelListener { finish() }.show()
+            }
+            .setOnCancelListener { finish() }.show()
     }
 }
