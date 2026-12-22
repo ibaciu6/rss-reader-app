@@ -41,7 +41,8 @@ fun main() {
 
     // Tranche 1: layout cycle, swipe, font, Play/Trailer links.
     check(LayoutPolicy.next("card") == "list")
-    check(LayoutPolicy.next("compact") == "card")
+    check(LayoutPolicy.next("compact") == "magazine")
+    check(LayoutPolicy.next("magazine") == "card")
     check(LayoutPolicy.normalize("bogus") == "card")
     check(SwipePolicy.action(200f, 10f, 72f) == "read")
     check(SwipePolicy.action(-200f, 10f, 72f) == "star")
@@ -82,6 +83,26 @@ fun main() {
     check(BackPolicy.next("nav", false) == "closeNav")
     check(BackPolicy.next("pointer", false) == "exitPointer")
     check(BackPolicy.next("search", false) == "clearSearch")
+
+    // Tranche 2: grouping, magazine columns, themes, bg, TTS.
+    check(GroupPolicy.next("none") == "feed")
+    check(GroupPolicy.next("date") == "none")
+    check(GroupPolicy.normalize("bogus") == "none")
+    val dayStart = 1_700_000_000_000L
+    check(GroupPolicy.dateBucket(dayStart + 1000, dayStart + 2000, dayStart) == "Today")
+    check(GroupPolicy.dateBucket(dayStart - 1000, dayStart + 2000, dayStart) == "Yesterday")
+    check(GroupPolicy.dateBucket(dayStart - 90_000_000L, dayStart, dayStart) == "Earlier")
+    check(MagazinePolicy.columns(390, false) == 2)
+    check(MagazinePolicy.columns(960, true) == 3)
+    check(MagazinePolicy.columns(1280, true) == 4)
+    check(MagazinePolicy.heroImageHeightDp in 140..240)
+    check(MagazinePolicy.cellImageHeightDp in 80..160)
+    check(ThemePolicy.next("catppuccin") == "midnight")
+    check(ThemePolicy.next("light") == "catppuccin")
+    check(ThemePolicy.normalize("bogus") == "catppuccin")
+    check(BgPolicy.next(0) == 1 && BgPolicy.next(6) == 0)
+    check(BgPolicy.normalize(2) == 0)
+    check(TtsPolicy.speed(99) == 1.5f && TtsPolicy.speed(-1) == 0.75f)
 
     println("policy tests OK")
 }

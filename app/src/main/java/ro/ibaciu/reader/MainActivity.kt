@@ -1,7 +1,17 @@
 package ro.ibaciu.reader
 
 import android.app.Activity
+import android.app.AlarmManager
 import android.app.AlertDialog
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
@@ -27,14 +37,78 @@ import android.view.ViewGroup
 import android.widget.*
 import kotlin.concurrent.thread
 
-// Catppuccin Mocha
+// Theme palette (mutable; ThemePolicy.apply swaps values, UI rebuilt).
 object C {
-    val base = Color.parseColor("#1E1E2E"); val mantle = Color.parseColor("#181825")
-    val surface = Color.parseColor("#313244"); val surfaceHi = Color.parseColor("#45475A")
-    val overlay = Color.parseColor("#6C7086")
-    val text = Color.parseColor("#CDD6F4"); val subtext = Color.parseColor("#A6ADC8")
-    val mauve = Color.parseColor("#CBA6F7"); val blue = Color.parseColor("#89B4FA")
-    val green = Color.parseColor("#A6E3A1"); val yellow = Color.parseColor("#F9E2AF")
+    var base = 0; var mantle = 0; var surface = 0; var surfaceHi = 0
+    var overlay = 0; var text = 0; var subtext = 0
+    var mauve = 0; var blue = 0; var green = 0; var yellow = 0
+    init { ThemePolicy.apply("catppuccin") }
+}
+
+/** Themes, same names as the web reader/player. Global sticky. */
+object ThemePolicy {
+    val names = listOf("catppuccin", "midnight", "slate", "light")
+    fun normalize(v: String?) = if (v in names) v!! else "catppuccin"
+    fun next(v: String) = names[(names.indexOf(normalize(v)) + 1) % names.size]
+    fun label(v: String) = when (normalize(v)) {
+        "midnight" -> "Midnight OLED"; "slate" -> "Slate"; "light" -> "Light"
+        else -> "Catppuccin Mocha"
+    }
+    fun apply(name: String) {
+        // base, mantle, surface, surfaceHi, overlay, text, subtext,
+        // mauve, blue, green, yellow
+        val hex = when (normalize(name)) {
+            "midnight" -> listOf("#000000","#050505","#121212","#1E1E1E","#5A5A5A",
+                "#EDEDED","#A8A8A8","#CBA6F7","#89B4FA","#A6E3A1","#F9E2AF")
+            "slate" -> listOf("#0F172A","#0B1120","#1E293B","#334155","#64748B",
+                "#E2E8F0","#94A3B8","#C4B5FD","#7DD3FC","#86EFAC","#FDE68A")
+            "light" -> listOf("#EFF1F5","#E6E9EF","#FFFFFF","#DCE0E8","#9CA0B0",
+                "#4C4F69","#6C6F85","#8839EF","#1E66F5","#40A02B","#DF8E1D")
+            else -> listOf("#1E1E2E","#181825","#313244","#45475A","#6C7086",
+                "#CDD6F4","#A6ADC8","#CBA6F7","#89B4FA","#A6E3A1","#F9E2AF")
+        }.map { Color.parseColor(it) }
+        C.base = hex[0]; C.mantle = hex[1]; C.surface = hex[2]; C.surfaceHi = hex[3]
+        C.overlay = hex[4]; C.text = hex[5]; C.subtext = hex[6]; C.mauve = hex[7]
+        C.blue = hex[8]; C.green = hex[9]; C.yellow = hex[10]
+    }
+}
+
+/** Pure tranche-2 policies: grouping, magazine columns, background
+ *  interval, TTS speed. */
+object GroupPolicy {
+    val modes = listOf("none", "feed", "date")
+    fun normalize(v: String?) = if (v in modes) v!! else "none"
+    fun next(v: String) = modes[(modes.indexOf(normalize(v)) + 1) % modes.size]
+    fun label(v: String) = when (normalize(v)) {
+        "feed" -> "by feed"; "date" -> "by date"; else -> "none"
+    }
+    /** Date bucket relative to local midnight of [now]. */
+    fun dateBucket(published: Long, now: Long, dayStart: Long): String = when {
+        published >= dayStart -> "Today"
+        published >= dayStart - 86_400_000L -> "Yesterday"
+        else -> "Earlier"
+    }
+}
+object MagazinePolicy {
+    fun columns(widthDp: Int, isTv: Boolean): Int = when {
+        widthDp >= 1100 -> 4
+        widthDp >= 800 -> 3
+        else -> 2
+    }
+    const val heroImageHeightDp = 200
+    const val cellImageHeightDp = 110
+}
+object BgPolicy {
+    val hours = listOf(0, 1, 3, 6)
+    fun normalize(h: Int) = if (h in hours) h else 0
+    fun next(h: Int) = hours[(hours.indexOf(normalize(h)) + 1) % hours.size]
+    fun label(h: Int) = if (normalize(h) == 0) "off" else "every ${normalize(h)}h"
+}
+object TtsPolicy {
+    val speeds = listOf(0.75f, 1f, 1.25f, 1.5f)
+    fun clampIndex(i: Int) = i.coerceIn(0, speeds.lastIndex)
+    fun speed(i: Int) = speeds[clampIndex(i)]
+    fun label(i: Int) = "${speed(i)}x"
 }
 
 /** Pure selection maths for the article list (unit-testable logic,
@@ -88,7 +162,7 @@ object LayoutPolicy {
     const val topButtonDp = 48
     const val cardImageHeightDp = 170
     fun textColWeight(listMode: Boolean) = if (listMode) 1f else 0f
-    val layouts = listOf("card", "list", "compact")
+    val layouts = listOf("card", "list", "compact", "magazine")
     fun normalize(v: String?) = if (v in layouts) v!! else "card"
     fun next(v: String) = layouts[(layouts.indexOf(normalize(v)) + 1) % layouts.size]
     fun label(v: String) = normalize(v).replaceFirstChar { it.uppercase() }
@@ -146,6 +220,15 @@ object BackPolicy {
     }
 }
 
+/** One list row: a collapsible group header, a single article, or a
+ *  magazine row of 1 (hero) to 4 articles side by side. */
+sealed class Row {
+    data class Header(val key: String, val title: String, val unread: Int,
+                      val collapsed: Boolean) : Row()
+    data class Single(val article: Article) : Row()
+    data class Magazine(val articles: List<Article>, val hero: Boolean) : Row()
+}
+
 class MainActivity : Activity() {
     private lateinit var store: Store
     private var articles: List<Article> = emptyList()
@@ -167,6 +250,19 @@ class MainActivity : Activity() {
     private var unreadOnly = false
     private var sortNewest = true
     private var fontIndex = 2
+    private var groupMode = "none"
+    private var scrollMarksRead = false
+    private var themeName = "catppuccin"
+    private var bgHours = 0
+    private var bgUnmeteredOnly = false
+    private var ttsSpeedIndex = 1
+    private val collapsedGroups = mutableSetOf<String>()
+    private var selectedCol = 0
+    private var undoSnapshot: Map<String, Pair<Boolean, Boolean>>? = null
+    private lateinit var undoBar: LinearLayout
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var ttsSpeaking = false
     private var refreshing = false
     private var backExitArmedUntil = 0L
     private lateinit var progress: ProgressBar
@@ -198,6 +294,15 @@ class MainActivity : Activity() {
         unreadOnly = prefs.getBoolean("unreadOnly", false)
         sortNewest = prefs.getBoolean("sortNewest", true)
         fontIndex = FontPolicy.clampIndex(prefs.getInt("fontIndex", 2))
+        groupMode = GroupPolicy.normalize(prefs.getString("group", "none"))
+        scrollMarksRead = prefs.getBoolean("scrollMarksRead", false)
+        themeName = ThemePolicy.normalize(prefs.getString("theme", "catppuccin"))
+        ThemePolicy.apply(themeName)
+        bgHours = BgPolicy.normalize(prefs.getInt("bgHours", 0))
+        bgUnmeteredOnly = prefs.getBoolean("bgUnmetered", false)
+        ttsSpeedIndex = TtsPolicy.clampIndex(prefs.getInt("ttsSpeed", 1))
+        collapsedGroups.addAll(prefs.getStringSet("collapsed", emptySet()) ?: emptySet())
+        BgRefresh.schedule(this)
         articles = store.all()
         setContentView(buildUi())
         render()
@@ -236,6 +341,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildUi(): View {
+        topButtons.clear()
         val root = FrameLayout(this).apply { setBackgroundColor(C.base) }
         rootView = root
         val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -294,11 +400,23 @@ class MainActivity : Activity() {
             setPadding(dp(8), 0, dp(8), dp(12)); clipToPadding = false
             this.adapter = this@MainActivity.adapter
             setOnItemClickListener { _, _, pos, _ ->
-                selectedPos = pos; openArticle(visible()[pos])
+                selectedPos = pos; selectedCol = 0; openSelected()
             }
             setOnItemLongClickListener { _, _, pos, _ ->
-                selectedPos = pos; toggleStar(visible()[pos]); true
+                // Long-press toggles read/unread (star is swipe/star key).
+                selectedPos = pos
+                articleAtRow(pos)?.let { toggleRead(it) }
+                true
             }
+            setOnScrollListener(object : AbsListView.OnScrollListener {
+                private var lastFirst = 0
+                override fun onScrollStateChanged(v: AbsListView?, state: Int) {}
+                override fun onScroll(v: AbsListView?, first: Int, count: Int, total: Int) {
+                    if (scrollMarksRead && first > lastFirst && count > 0)
+                        markScrolledPast(first)
+                    lastFirst = first
+                }
+            })
             setOnItemSelectedListener(object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
                     parent: AdapterView<*>?, view: View?, pos: Int, id: Long,
@@ -339,7 +457,7 @@ class MainActivity : Activity() {
                             val pos = list.pointToPosition(downX.toInt(), downY.toInt())
                             if (act != null && pos != AdapterView.INVALID_POSITION) {
                                 selectedPos = pos
-                                val a = visible().getOrNull(pos)
+                                val a = articleAtRow(pos)
                                 if (a != null) {
                                     if (act == "read") markRead(a) else toggleStar(a)
                                 }
@@ -370,6 +488,15 @@ class MainActivity : Activity() {
             elevation = dp(8).toFloat()
         }
         root.addView(navPanel)
+
+        undoBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = rounded(C.surfaceHi, 12); visibility = View.GONE
+            setPadding(dp(16), dp(6), dp(8), dp(6)); elevation = dp(10).toFloat()
+            layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                .apply { bottomMargin = dp(20) }
+        }
+        root.addView(undoBar)
 
         cursorView = CursorView(this).apply { visibility = View.GONE }
         root.addView(cursorView, FrameLayout.LayoutParams(-1, -1))
@@ -411,6 +538,50 @@ class MainActivity : Activity() {
         return v
     }
 
+    /** Display rows for the current filter/layout/grouping. Magazine
+     *  chunks within each group: hero first, then column rows. */
+    private fun rows(): List<Row> {
+        val items = visible()
+        val groups: List<Pair<String, List<Article>>> = when (groupMode) {
+            "feed" -> items.groupBy { it.feedTitle }.entries
+                .sortedByDescending { e -> e.value.maxOf { it.published } }
+                .map { it.key to it.value }
+            "date" -> {
+                val cal = java.util.Calendar.getInstance()
+                cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+                cal.set(java.util.Calendar.MINUTE, 0)
+                cal.set(java.util.Calendar.SECOND, 0)
+                cal.set(java.util.Calendar.MILLISECOND, 0)
+                val dayStart = cal.timeInMillis; val now = System.currentTimeMillis()
+                val order = listOf("Today", "Yesterday", "Earlier")
+                items.groupBy { GroupPolicy.dateBucket(it.published, now, dayStart) }
+                    .entries.sortedBy { order.indexOf(it.key) }.map { it.key to it.value }
+            }
+            else -> listOf("" to items)
+        }
+        val out = mutableListOf<Row>()
+        val cols = MagazinePolicy.columns(
+            resources.configuration.screenWidthDp, isTv)
+        for ((key, arts) in groups) {
+            if (arts.isEmpty()) continue
+            val collapsed = groupMode != "none" && key in collapsedGroups
+            if (groupMode != "none") out += Row.Header(
+                key, key, arts.count { !it.read }, collapsed)
+            if (collapsed) continue
+            if (layoutMode == "magazine") {
+                out += Row.Magazine(listOf(arts.first()), hero = true)
+                arts.drop(1).chunked(cols).forEach { out += Row.Magazine(it, hero = false) }
+            } else arts.forEach { out += Row.Single(it) }
+        }
+        return out
+    }
+
+    private fun articleAtRow(pos: Int): Article? = when (val r = rows().getOrNull(pos)) {
+        is Row.Single -> r.article
+        is Row.Magazine -> r.articles.getOrNull(selectedCol) ?: r.articles.firstOrNull()
+        else -> null
+    }
+
     private fun render() {
         titleBar.text = when {
             filter == "unread" -> "Unread"; filter == "all" -> "All articles"
@@ -419,13 +590,14 @@ class MainActivity : Activity() {
             filter.startsWith("feed:") -> filter.drop(5); else -> "Reader"
         }
         val items = visible()
-        selectedPos = SelectionPolicy.clamp(selectedPos, items.size)
+        val displayRows = rows()
+        selectedPos = SelectionPolicy.clamp(selectedPos, displayRows.size)
         // Reuse one adapter: replacing it on every render reset the
         // ListView selection/scroll, another reason D-pad position
         // appeared lost.
-        adapter.items = items
+        adapter.rows = displayRows
         adapter.notifyDataSetChanged()
-        if (items.isNotEmpty()) {
+        if (displayRows.isNotEmpty()) {
             list.setItemChecked(selectedPos, true)
             list.setSelection(selectedPos)
         }
@@ -434,7 +606,7 @@ class MainActivity : Activity() {
             "${items.size} shown · $unread unread · ${LayoutPolicy.label(layoutMode)}" +
             (if (unreadOnly) " · unread only" else "") +
             (if (sortNewest) " · newest" else " · oldest") +
-            if (items.isNotEmpty()) " · ${selectedPos + 1}/${items.size}" else ""
+            if (displayRows.isNotEmpty()) " · ${selectedPos + 1}/${displayRows.size}" else ""
         emptyView.text = when {
             articles.isEmpty() -> "No cached articles yet.\nPull down or tap ⟳ to refresh."
             query.isNotBlank() -> "No matches for \"$query\"."
@@ -445,13 +617,29 @@ class MainActivity : Activity() {
         buildNav()
     }
 
-    /** Paint the selection ring on the visible cards. */
+    /** Paint the selection ring on the visible cards/headers/cells. */
     private fun refreshSelectionHighlight() {
+        val displayRows = adapter.rows
         for (i in 0 until list.childCount) {
             val wrap = list.getChildAt(i) as? LinearLayout ?: continue
-            val card = wrap.getChildAt(0) ?: continue
             val pos = list.firstVisiblePosition + i
-            card.background = if (pos == selectedPos) selectedCardBg() else rounded(C.surface)
+            val row = displayRows.getOrNull(pos)
+            if (row is Row.Magazine) {
+                val inner = wrap.getChildAt(0) as? LinearLayout ?: continue
+                for (c in 0 until inner.childCount) {
+                    val cell = inner.getChildAt(c)
+                    cell.background = if (pos == selectedPos &&
+                        c == selectedCol.coerceAtMost(row.articles.lastIndex))
+                        selectedCardBg() else rounded(C.surface)
+                }
+            } else {
+                val card = wrap.getChildAt(0) ?: continue
+                card.background = when {
+                    pos == selectedPos -> selectedCardBg()
+                    row is Row.Header -> rounded(C.mantle)
+                    else -> rounded(C.surface)
+                }
+            }
         }
     }
 
@@ -469,57 +657,190 @@ class MainActivity : Activity() {
     /** Move the D-pad selection by [delta] items and scroll it into
      *  view. This is the selected-item jump the remote drives. */
     private fun moveSelection(delta: Int) {
-        val items = visible()
-        if (items.isEmpty()) return
-        selectedPos = SelectionPolicy.move(selectedPos, delta, items.size)
+        val displayRows = rows()
+        if (displayRows.isEmpty()) return
+        selectedPos = SelectionPolicy.move(selectedPos, delta, displayRows.size)
+        selectedCol = 0
         list.requestFocus()
         list.setItemChecked(selectedPos, true)
         list.setSelection(selectedPos)
         list.smoothScrollToPosition(selectedPos)
-        status.text = "${selectedPos + 1}/${items.size} · ${items[selectedPos].feedTitle}"
+        val label = when (val r = displayRows[selectedPos]) {
+            is Row.Header -> r.title
+            is Row.Single -> r.article.feedTitle
+            is Row.Magazine -> r.articles.firstOrNull()?.feedTitle ?: ""
+        }
+        status.text = "${selectedPos + 1}/${displayRows.size} · $label"
         list.post { refreshSelectionHighlight() }
     }
 
     private fun openSelected() {
-        val items = visible()
-        if (items.isEmpty()) return
-        selectedPos = SelectionPolicy.clamp(selectedPos, items.size)
-        openArticle(items[selectedPos])
+        val displayRows = rows()
+        if (displayRows.isEmpty()) return
+        selectedPos = SelectionPolicy.clamp(selectedPos, displayRows.size)
+        when (val r = displayRows[selectedPos]) {
+            is Row.Header -> toggleGroup(r.key)
+            else -> articleAtRow(selectedPos)?.let { openArticle(it) }
+        }
+    }
+
+    private fun toggleGroup(key: String) {
+        if (key in collapsedGroups) collapsedGroups.remove(key)
+        else collapsedGroups.add(key)
+        prefs.edit().putStringSet("collapsed", collapsedGroups.toSet()).apply()
+        render(); focusList()
     }
 
     private fun savePrefs() {
         prefs.edit().putString("layout", layoutMode)
             .putBoolean("unreadOnly", unreadOnly)
             .putBoolean("sortNewest", sortNewest)
-            .putInt("fontIndex", fontIndex).apply()
+            .putInt("fontIndex", fontIndex)
+            .putString("group", groupMode)
+            .putBoolean("scrollMarksRead", scrollMarksRead)
+            .putString("theme", themeName)
+            .putInt("bgHours", bgHours)
+            .putBoolean("bgUnmetered", bgUnmeteredOnly)
+            .putInt("ttsSpeed", ttsSpeedIndex).apply()
+    }
+
+    /** Snapshot read/starred for [targets], show Undo for 5s. Undo
+     *  restores the exact previous set, not just the last item. */
+    private fun offerUndo(label: String, targets: List<Article>) {
+        if (targets.isEmpty()) return
+        val fresh = targets.associate { it.id to (it.read to it.starred) }
+        // Merge into a still-visible snapshot so scroll-marking in
+        // steps undoes the whole run, earliest state winning.
+        undoSnapshot = if (undoBar.visibility == View.VISIBLE && undoSnapshot != null)
+            fresh + undoSnapshot!! else fresh
+        undoBar.removeAllViews()
+        undoBar.addView(TextView(this).apply {
+            text = label; setTextColor(C.text); textSize = 14f
+        })
+        undoBar.addView(button("Undo") {
+            val snap = undoSnapshot ?: return@button
+            articles.forEach { a -> snap[a.id]?.let { (r, st) -> a.read = r; a.starred = st } }
+            store.setStates(snap)
+            undoSnapshot = null; undoBar.visibility = View.GONE
+            render()
+            Toast.makeText(this, "Undone", Toast.LENGTH_SHORT).show()
+        }.apply { layoutParams = LinearLayout.LayoutParams(-2, dp(44)) })
+        undoBar.visibility = View.VISIBLE
+        undoBar.bringToFront()
+        if (pointerMode) cursorView.bringToFront()
+        mainHandler.postDelayed({
+            if (undoBar.visibility == View.VISIBLE) {
+                undoBar.visibility = View.GONE; undoSnapshot = null
+            }
+        }, 5000)
     }
 
     /** Secondary view options, global/sticky across feeds. */
     private fun showOptions() {
+        val notify = prefs.getStringSet("notifyFolders", emptySet()) ?: emptySet()
         val items = arrayOf(
             "Layout: ${LayoutPolicy.label(layoutMode)} (tap to change)",
+            "Group: ${GroupPolicy.label(groupMode)}",
             "Unread only: ${if (unreadOnly) "on" else "off"}",
             "Sort: ${if (sortNewest) "newest first" else "oldest first"}",
+            "Scroll marks read: ${if (scrollMarksRead) "on" else "off"}",
+            "Theme: ${ThemePolicy.label(themeName)}",
             "Article font: ${FontPolicy.size(fontIndex).toInt()}sp (tap to enlarge)",
+            "Listen speed: ${TtsPolicy.label(ttsSpeedIndex)}",
+            "Background refresh: ${BgPolicy.label(bgHours)}",
+            "Background on unmetered only: ${if (bgUnmeteredOnly) "on" else "off"}",
+            "Notify folders: ${if (notify.isEmpty()) "none" else notify.joinToString()}",
         )
         AlertDialog.Builder(this).setTitle("Options")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> layoutMode = LayoutPolicy.next(layoutMode)
-                    1 -> unreadOnly = !unreadOnly
-                    2 -> sortNewest = !sortNewest
-                    3 -> fontIndex = FontPolicy.clampIndex(
+                    1 -> groupMode = GroupPolicy.next(groupMode)
+                    2 -> unreadOnly = !unreadOnly
+                    3 -> sortNewest = !sortNewest
+                    4 -> scrollMarksRead = !scrollMarksRead
+                    5 -> {
+                        themeName = ThemePolicy.next(themeName)
+                        ThemePolicy.apply(themeName); savePrefs()
+                        // Rebuild so every surface picks up the palette.
+                        setContentView(buildUi()); render(); focusList()
+                        Toast.makeText(this, ThemePolicy.label(themeName),
+                            Toast.LENGTH_SHORT).show()
+                        return@setItems
+                    }
+                    6 -> fontIndex = FontPolicy.clampIndex(
                         if (fontIndex >= FontPolicy.sizes.lastIndex) 0 else fontIndex + 1)
+                    7 -> ttsSpeedIndex = TtsPolicy.clampIndex(
+                        if (ttsSpeedIndex >= TtsPolicy.speeds.lastIndex) 0
+                        else ttsSpeedIndex + 1)
+                    8 -> {
+                        bgHours = BgPolicy.next(bgHours); savePrefs()
+                        if (bgHours > 0) requestNotificationPermission()
+                        BgRefresh.schedule(this)
+                    }
+                    9 -> { bgUnmeteredOnly = !bgUnmeteredOnly; savePrefs()
+                        BgRefresh.schedule(this) }
+                    10 -> { chooseNotifyFolders(); return@setItems }
                 }
-                savePrefs(); selectedPos = 0; render()
+                savePrefs(); selectedPos = 0; selectedCol = 0; render()
                 if (articlePanel.visibility == View.VISIBLE) current?.let { openArticle(it) }
             }.setNegativeButton("Close", null).show()
     }
 
+    private fun requestNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED)
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+    }
+
+    private fun chooseNotifyFolders() {
+        val folders = articles.map { it.folder }.distinct().sorted()
+        val chosen = (prefs.getStringSet("notifyFolders", emptySet())
+            ?: emptySet()).toMutableSet()
+        val checked = folders.map { it in chosen }.toBooleanArray()
+        AlertDialog.Builder(this).setTitle("Notify for new articles in")
+            .setMultiChoiceItems(folders.toTypedArray(), checked) { _, i, on ->
+                if (on) chosen.add(folders[i]) else chosen.remove(folders[i])
+            }
+            .setPositiveButton("Save") { _, _ ->
+                prefs.edit().putStringSet("notifyFolders", chosen).apply()
+                if (chosen.isNotEmpty()) requestNotificationPermission()
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
     private fun markRead(a: Article) {
-        if (!a.read) { a.read = true; store.setRead(a.id, true) }
-        Toast.makeText(this, "Marked read", Toast.LENGTH_SHORT).show()
+        if (a.read) return
+        offerUndo("Marked read", listOf(a))
+        a.read = true; store.setRead(a.id, true)
         render()
+    }
+
+    private fun toggleRead(a: Article) {
+        offerUndo(if (a.read) "Marked unread" else "Marked read", listOf(a))
+        a.read = !a.read; store.setRead(a.id, a.read)
+        render()
+    }
+
+    /** Opt-in scroll tracking: rows scrolled fully past become read,
+     *  with the same Undo. No re-render (would reset scroll). */
+    private fun markScrolledPast(firstVisible: Int) {
+        val displayRows = adapter.rows
+        val targets = mutableListOf<Article>()
+        for (i in 0 until firstVisible.coerceAtMost(displayRows.size)) {
+            when (val r = displayRows[i]) {
+                is Row.Single -> if (!r.article.read) targets += r.article
+                is Row.Magazine -> targets += r.articles.filter { !it.read }
+                is Row.Header -> {}
+            }
+        }
+        if (targets.isEmpty()) return
+        offerUndo("Marked ${targets.size} read (scrolled)", targets)
+        targets.forEach { it.read = true }
+        store.setStates(targets.associate { it.id to (true to it.starred) })
+        adapter.notifyDataSetChanged()
     }
 
     private fun toggleStar(a: Article) {
@@ -649,10 +970,11 @@ class MainActivity : Activity() {
         when (event.keyCode) {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY -> {
                 if (!articleOpen) { refresh(); return true }
+                current?.let { toggleTts(it) }; return true
             }
             KeyEvent.KEYCODE_STAR, KeyEvent.KEYCODE_BOOKMARK -> {
                 val target = if (articleOpen) current
-                    else visible().getOrNull(selectedPos)
+                    else articleAtRow(selectedPos)
                 target?.let { toggleStar(it); if (articleOpen) openArticle(it) }
                 return true
             }
@@ -732,8 +1054,21 @@ class MainActivity : Activity() {
             }
             KeyEvent.KEYCODE_MEDIA_NEXT -> { moveSelection(1); return true }
             KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { moveSelection(-1); return true }
-            KeyEvent.KEYCODE_DPAD_LEFT -> { toggleNav(); return true }
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                val r = rows().getOrNull(selectedPos)
+                if (r is Row.Magazine && selectedCol > 0) {
+                    selectedCol--; refreshSelectionHighlight()
+                } else toggleNav()
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                val r = rows().getOrNull(selectedPos)
+                if (r is Row.Magazine && selectedCol < r.articles.lastIndex) {
+                    selectedCol++; refreshSelectionHighlight()
+                } else if (event.repeatCount == 0) openSelected()
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                 if (event.repeatCount == 0) openSelected()
                 return true
@@ -764,6 +1099,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "BACK again to exit", Toast.LENGTH_SHORT).show()
             }
             "articleToNav" -> {
+                stopTts()
                 articlePanel.visibility = View.GONE; current = null
                 render(); toggleNav()
             }
@@ -943,6 +1279,60 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Play opens rss-player-app when installed, browser otherwise. */
+    private fun openWatch(url: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        try {
+            startActivity(Intent(intent).setPackage("ro.ibaciu.player"))
+        } catch (_: Exception) {
+            try { startActivity(intent) } catch (_: Exception) {
+                Toast.makeText(this, "No app can open this link",
+                    Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun toggleTts(a: Article) {
+        if (ttsSpeaking) { stopTts(); return }
+        val speak = {
+            tts?.setSpeechRate(TtsPolicy.speed(ttsSpeedIndex))
+            val text = a.title + ". " + FeedEngine.stripTags(
+                ArticleLinks.strip(a.bodyHtml)).take(6000)
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "article")
+            ttsSpeaking = true
+            Toast.makeText(this, "Listening · tap 🔊 or BACK to stop",
+                Toast.LENGTH_SHORT).show()
+        }
+        if (tts == null) {
+            tts = TextToSpeech(this) { status ->
+                tts?.setOnUtteranceProgressListener(
+                    object : android.speech.tts.UtteranceProgressListener() {
+                        override fun onStart(id: String?) {}
+                        override fun onDone(id: String?) { ttsSpeaking = false }
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(id: String?) { ttsSpeaking = false }
+                    })
+                ttsReady = status == TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    tts?.language = Locale.getDefault()
+                    runOnUiThread { speak() }
+                } else runOnUiThread {
+                    Toast.makeText(this, "Text-to-speech unavailable",
+                        Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else if (ttsReady) speak()
+    }
+
+    private fun stopTts() {
+        if (ttsSpeaking) { tts?.stop(); ttsSpeaking = false }
+    }
+
+    override fun onDestroy() {
+        stopTts(); tts?.shutdown(); tts = null
+        super.onDestroy()
+    }
+
     private fun refresh() {
         if (refreshing) return
         refreshing = true
@@ -982,12 +1372,18 @@ class MainActivity : Activity() {
     }
 
     private fun markAllRead() {
-        val ids = visible().filter { !it.read }.map { it.id }
-        store.markAllRead(ids); articles.forEach { if (it.id in ids) it.read = true }; render()
-        Toast.makeText(this, "Marked ${ids.size} read", Toast.LENGTH_SHORT).show()
+        val targets = visible().filter { !it.read }
+        if (targets.isEmpty()) {
+            Toast.makeText(this, "Nothing unread here", Toast.LENGTH_SHORT).show()
+            return
+        }
+        offerUndo("Marked ${targets.size} read", targets)
+        val ids = targets.map { it.id }
+        store.markAllRead(ids); targets.forEach { it.read = true }; render()
     }
 
     private fun closeArticle() {
+        stopTts()
         articlePanel.visibility = View.GONE
         current = null
         render(); focusList()
@@ -1004,14 +1400,21 @@ class MainActivity : Activity() {
             ).show()
             return
         }
-        selectedPos = next
         openArticle(items[next])
     }
 
     private fun openArticle(a: Article) {
+        stopTts()
         current = a
-        val idx = visible().indexOfFirst { it.id == a.id }
-        if (idx >= 0) selectedPos = idx
+        rows().forEachIndexed { i, r ->
+            when (r) {
+                is Row.Single -> if (r.article.id == a.id) {
+                    selectedPos = i; selectedCol = 0 }
+                is Row.Magazine -> r.articles.indexOfFirst { it.id == a.id }
+                    .takeIf { it >= 0 }?.let { selectedPos = i; selectedCol = it }
+                is Row.Header -> {}
+            }
+        }
         if (!a.read) { a.read = true; store.setRead(a.id, true) }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(16), dp(18), dp(32))
@@ -1048,6 +1451,11 @@ class MainActivity : Activity() {
         actions.addView(action("A+", 0.8f, "Larger font") {
             fontIndex = FontPolicy.clampIndex(fontIndex + 1); savePrefs(); openArticle(a)
         })
+        actions.addView(action(if (a.read) "○" else "●", 0.7f,
+            if (a.read) "Mark unread" else "Mark read") {
+            a.read = !a.read; store.setRead(a.id, a.read); openArticle(a)
+        })
+        actions.addView(action("🔊", 0.7f, "Listen") { toggleTts(a) })
         actions.addView(action("‹", 0.7f, "Previous article") { stepArticle(-1) })
         actions.addView(action("›", 0.7f, "Next article") { stepArticle(1) })
         col.addView(actions)
@@ -1057,8 +1465,7 @@ class MainActivity : Activity() {
             val watch = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0)
             }
-            play?.let { url -> watch.addView(action("▶ Play", 1f) {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }) }
+            play?.let { url -> watch.addView(action("▶ Play", 1f) { openWatch(url) }) }
             trailer?.let { url -> watch.addView(action("Trailer", 1f) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }) }
             col.addView(watch)
@@ -1114,34 +1521,80 @@ class MainActivity : Activity() {
         articlePanel.post { if (!pointerMode) articlePanel.requestFocus() }
     }
 
-    inner class ArticleAdapter(var items: List<Article>) : BaseAdapter() {
-        override fun getCount() = items.size
-        override fun getItem(p: Int) = items[p]
+    inner class ArticleAdapter(var rows: List<Row>) : BaseAdapter() {
+        override fun getCount() = rows.size
+        override fun getItem(p: Int) = rows[p]
         override fun getItemId(p: Int) = p.toLong()
         override fun getView(p: Int, convert: View?, parent: ViewGroup?): View {
-            val a = items[p]
-            val compact = layoutMode == "compact"
-            val listMode = layoutMode == "list"
-            val card = LinearLayout(this@MainActivity).apply {
-                orientation = if (listMode) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-                background = if (p == selectedPos) selectedCardBg() else rounded(C.surface)
-                setPadding(dp(if (compact) 10 else 14), dp(if (compact) 7 else 12),
-                    dp(if (compact) 10 else 14), dp(if (compact) 7 else 12))
-                layoutParams = AbsListView.LayoutParams(-1, -2)
-            }
             val wrap = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(0, dp(if (compact) 2 else 5), 0, dp(if (compact) 2 else 5))
+                setPadding(0, dp(4), 0, dp(4))
             }
-            // Thumbnail/poster (not in compact). Card: full-width hero;
-            // list: side thumb. Recycle-safe via ImageLoader tag check.
+            when (val row = rows[p]) {
+                is Row.Header -> wrap.addView(TextView(this@MainActivity).apply {
+                    text = "${if (row.collapsed) "▸" else "▾"} ${row.title}" +
+                        if (row.unread > 0) "   ${row.unread} unread" else ""
+                    setTextColor(C.blue); textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
+                    background = if (p == selectedPos) selectedCardBg() else rounded(C.mantle)
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                    isFocusable = false
+                    setOnClickListener { selectedPos = p; toggleGroup(row.key) }
+                })
+                is Row.Single -> wrap.addView(articleCell(row.article, p, hero = false))
+                is Row.Magazine -> {
+                    val inner = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                    }
+                    row.articles.forEachIndexed { col, a ->
+                        val cell = articleCell(a, p, hero = row.hero)
+                        cell.layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                            .apply { if (col > 0) leftMargin = dp(8) }
+                        if (p == selectedPos &&
+                            col == selectedCol.coerceAtMost(row.articles.lastIndex))
+                            cell.background = selectedCardBg()
+                        cell.setOnClickListener {
+                            selectedPos = p; selectedCol = col; openArticle(a)
+                        }
+                        inner.addView(cell)
+                    }
+                    wrap.addView(inner)
+                }
+            }
+            return wrap
+        }
+
+        /** One article card. Bounded image, title/meta always visible
+         *  (v0.4.0 lesson). Magazine cells are vertical, hero wider. */
+        private fun articleCell(a: Article, rowPos: Int, hero: Boolean): LinearLayout {
+            val compact = layoutMode == "compact"
+            val listMode = layoutMode == "list"
+            val magazine = layoutMode == "magazine"
+            val card = LinearLayout(this@MainActivity).apply {
+                orientation = if (listMode) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                background = if (!magazine && rowPos == selectedPos)
+                    selectedCardBg() else rounded(C.surface)
+                setPadding(dp(if (compact) 10 else 14), dp(if (compact) 7 else 12),
+                    dp(if (compact) 10 else 14), dp(if (compact) 7 else 12))
+                if (!magazine) layoutParams = AbsListView.LayoutParams(-1, -2)
+            }
             if (!compact && a.imageUrl.isNotBlank()) {
                 val iv = ImageView(this@MainActivity).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     setBackgroundColor(C.mantle)
-                    layoutParams = if (listMode)
-                        LinearLayout.LayoutParams(dp(84), dp(84)).apply { rightMargin = dp(12) }
-                    else LinearLayout.LayoutParams(-1, dp(LayoutPolicy.cardImageHeightDp)).apply { bottomMargin = dp(10) }
+                    layoutParams = when {
+                        listMode -> LinearLayout.LayoutParams(dp(84), dp(84))
+                            .apply { rightMargin = dp(12) }
+                        hero -> LinearLayout.LayoutParams(-1,
+                            dp(MagazinePolicy.heroImageHeightDp))
+                            .apply { bottomMargin = dp(10) }
+                        magazine -> LinearLayout.LayoutParams(-1,
+                            dp(MagazinePolicy.cellImageHeightDp))
+                            .apply { bottomMargin = dp(8) }
+                        else -> LinearLayout.LayoutParams(-1,
+                            dp(LayoutPolicy.cardImageHeightDp))
+                            .apply { bottomMargin = dp(10) }
+                    }
                 }
                 card.addView(iv); ImageLoader.into(iv, a.imageUrl, a.link)
             }
@@ -1153,49 +1606,133 @@ class MainActivity : Activity() {
                     else LinearLayout.LayoutParams(-1, -2)
             }
             textCol.addView(TextView(this@MainActivity).apply {
-                val when_ = if (a.published > 0) DateUtils.getRelativeTimeSpanString(a.published) else ""
-                text = "${if (a.read) "" else "● "}${a.feedTitle} · $when_${if (a.starred) "  ★" else ""}"
+                val when_ = if (a.published > 0)
+                    DateUtils.getRelativeTimeSpanString(a.published) else ""
+                text = "${if (a.read) "" else "● "}${a.feedTitle} · $when_" +
+                    if (a.starred) "  ★" else ""
                 setTextColor(if (a.read) C.overlay else C.green); textSize = 12f
                 isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
             })
             textCol.addView(TextView(this@MainActivity).apply {
                 text = a.title; setTextColor(if (a.read) C.subtext else C.text)
                 textSize = if (compact) 15f else 17f
-                if (!a.read) setTypeface(null, Typeface.BOLD); setPadding(0, dp(4), 0, dp(4))
+                if (!a.read) setTypeface(null, Typeface.BOLD)
+                setPadding(0, dp(4), 0, dp(4))
                 maxLines = if (compact) 2 else 3
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
-            if (!compact) {
+            if (!compact && (!magazine || hero)) {
                 val ex = FeedEngine.excerpt(a.bodyHtml)
                 if (ex.isNotBlank()) textCol.addView(TextView(this@MainActivity).apply {
                     text = ex; setTextColor(C.subtext); textSize = 14f
                     maxLines = if (listMode) 2 else 3
                 })
+            }
+            if (!compact) {
                 val play = ArticleLinks.find(a.bodyHtml, "Play")
                 val trailer = ArticleLinks.find(a.bodyHtml, "Trailer")
                 if (play != null || trailer != null) {
                     val row = LinearLayout(this@MainActivity).apply {
                         orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0)
                     }
-                    fun chip(label: String, url: String) = TextView(this@MainActivity).apply {
-                        text = label; setTextColor(C.base); textSize = 14f
-                        setTypeface(null, Typeface.BOLD)
-                        background = rounded(if (label.contains("Play")) C.green else C.mauve, 10)
-                        setPadding(dp(14), dp(8), dp(14), dp(8))
-                        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
-                        isFocusable = false
-                        setOnClickListener {
-                            selectedPos = p
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    fun chip(label: String, url: String, watch: Boolean) =
+                        TextView(this@MainActivity).apply {
+                            text = label; setTextColor(C.base); textSize = 14f
+                            setTypeface(null, Typeface.BOLD)
+                            background = rounded(
+                                if (label.contains("Play")) C.green else C.mauve, 10)
+                            setPadding(dp(14), dp(8), dp(14), dp(8))
+                            layoutParams = LinearLayout.LayoutParams(-2, -2)
+                                .apply { rightMargin = dp(8) }
+                            isFocusable = false
+                            setOnClickListener {
+                                selectedPos = rowPos
+                                if (watch) openWatch(url)
+                                else startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }
                         }
-                    }
-                    play?.let { row.addView(chip("▶ Play", it)) }
-                    trailer?.let { row.addView(chip("Trailer", it)) }
+                    play?.let { row.addView(chip("▶ Play", it, watch = true)) }
+                    trailer?.let { row.addView(chip("Trailer", it, watch = false)) }
                     textCol.addView(row)
                 }
             }
             card.addView(textCol)
-            wrap.addView(card); return wrap
+            return card
         }
+    }
+}
+
+/** Background refresh: periodic alarm (off/1h/3h/6h), optional
+ *  unmetered-only, quiet notification only for opted-in folders.
+ *  No account/cloud. */
+object BgRefresh {
+    fun schedule(ctx: Context) {
+        val prefs = ctx.getSharedPreferences("reader", Context.MODE_PRIVATE)
+        val hours = BgPolicy.normalize(prefs.getInt("bgHours", 0))
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val pi = PendingIntent.getBroadcast(
+            ctx, 42, Intent(ctx, RefreshReceiver::class.java)
+                .setAction("ro.ibaciu.reader.REFRESH"),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        am.cancel(pi)
+        if (hours == 0) return
+        am.setInexactRepeating(
+            AlarmManager.RTC_WAKEUP,
+            System.currentTimeMillis() + hours * 3_600_000L,
+            hours * 3_600_000L, pi)
+    }
+}
+
+class RefreshReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action == Intent.ACTION_BOOT_COMPLETED) {
+            BgRefresh.schedule(context); return
+        }
+        if (intent?.action != "ro.ibaciu.reader.REFRESH") return
+        val prefs = context.getSharedPreferences("reader", Context.MODE_PRIVATE)
+        if (BgPolicy.normalize(prefs.getInt("bgHours", 0)) == 0) return
+        if (prefs.getBoolean("bgUnmetered", false)) {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as ConnectivityManager
+            @Suppress("DEPRECATION")
+            if (cm.activeNetworkInfo?.isConnected != true || cm.isActiveNetworkMetered)
+                return
+        }
+        val pending = goAsync()
+        kotlin.concurrent.thread {
+            try {
+                val store = Store(context)
+                val before = store.existingIds()
+                val notifyFolders = prefs.getStringSet("notifyFolders", emptySet())
+                    ?: emptySet()
+                var fresh = 0
+                val feeds = FeedEngine.parseOpml(FeedEngine.fetch(FeedEngine.OPML_URL))
+                for (feed in feeds) try {
+                    FeedEngine.parseFeed(feed, FeedEngine.fetch(feed.xmlUrl)).forEach { a ->
+                        if (a.id !in before && a.folder in notifyFolders) fresh++
+                        store.upsert(a)
+                    }
+                } catch (_: Exception) { /* one bad feed must not stop refresh */ }
+                if (fresh > 0) notify(context, fresh)
+            } catch (_: Exception) { /* quiet: next alarm retries */ }
+            finally { pending.finish() }
+        }
+    }
+
+    private fun notify(ctx: Context, count: Int) {
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+            as NotificationManager
+        nm.createNotificationChannel(NotificationChannel(
+            "new-articles", "New articles", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(
+            ctx, 1, Intent(ctx, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(ctx, "new-articles")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("RSS Reader")
+            .setContentText("$count new article${if (count == 1) "" else "s"}")
+            .setContentIntent(open).setAutoCancel(true).build()
+        try { nm.notify(1001, n) } catch (_: SecurityException) { }
     }
 }
