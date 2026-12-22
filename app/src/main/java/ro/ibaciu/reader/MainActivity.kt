@@ -81,6 +81,13 @@ object PointerPolicy {
 
 /** Pure tranche-1 policies (layout, swipe, font, action links). */
 object LayoutPolicy {
+    // Bounded chrome/card sizes (dp): a weighted text column inside a
+    // vertical card, or an unbounded toolbar, inflates the item/top
+    // bar to fill the screen and pushes title/meta below the fold.
+    const val toolbarHeightDp = 56
+    const val topButtonDp = 48
+    const val cardImageHeightDp = 170
+    fun textColWeight(listMode: Boolean) = if (listMode) 1f else 0f
     val layouts = listOf("card", "list", "compact")
     fun normalize(v: String?) = if (v in layouts) v!! else "card"
     fun next(v: String) = layouts[(layouts.indexOf(normalize(v)) + 1) % layouts.size]
@@ -207,12 +214,14 @@ class MainActivity : Activity() {
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(C.mantle); setPadding(dp(8), dp(10), dp(8), dp(10))
+            setBackgroundColor(C.mantle); setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(LayoutPolicy.toolbarHeightDp))
         }
         top.addView(topButton("☰") { toggleNav() })
         titleBar = TextView(this).apply {
             text = "Unread"; setTextColor(C.text); textSize = 20f
             setTypeface(null, Typeface.BOLD); setPadding(dp(8), 0, 0, 0)
+            isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         top.addView(titleBar)
@@ -316,7 +325,7 @@ class MainActivity : Activity() {
         }
         main.addView(emptyView)
         main.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(main)
+        root.addView(main, FrameLayout.LayoutParams(-1, -1))
 
         articlePanel = ScrollView(this).apply {
             setBackgroundColor(C.base); visibility = View.GONE
@@ -342,11 +351,19 @@ class MainActivity : Activity() {
     private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
         text = label; setTextColor(C.text); background = focusableBg(C.surface)
         isFocusable = true; isFocusableInTouchMode = false
-        minWidth = dp(48); minHeight = dp(48); setOnClickListener { onClick() }
+        minWidth = dp(48); minHeight = dp(48); setPadding(dp(12), 0, dp(12), 0)
+        layoutParams = LinearLayout.LayoutParams(-2, dp(48))
+        setOnClickListener { onClick() }
     }
 
     private fun topButton(label: String, onClick: () -> Unit): Button =
-        button(label, onClick).also { topButtons.add(it) }
+        button(label, onClick).also {
+            it.minWidth = 0; it.minHeight = 0; it.setPadding(0, 0, 0, 0)
+            it.textSize = 18f
+            it.layoutParams = LinearLayout.LayoutParams(
+                dp(LayoutPolicy.topButtonDp), dp(LayoutPolicy.topButtonDp))
+            topButtons.add(it)
+        }
 
     private fun visible(): List<Article> {
         var v = when {
@@ -1020,6 +1037,7 @@ class MainActivity : Activity() {
         if (a.imageUrl.isNotBlank() && !a.bodyHtml.contains(a.imageUrl)) {
             val hero = ImageView(this).apply {
                 adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+                maxHeight = dp(320)
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
                     .apply { bottomMargin = dp(14) }
             }
@@ -1066,24 +1084,29 @@ class MainActivity : Activity() {
                     setBackgroundColor(C.mantle)
                     layoutParams = if (listMode)
                         LinearLayout.LayoutParams(dp(84), dp(84)).apply { rightMargin = dp(12) }
-                    else LinearLayout.LayoutParams(-1, dp(190)).apply { bottomMargin = dp(10) }
+                    else LinearLayout.LayoutParams(-1, dp(LayoutPolicy.cardImageHeightDp)).apply { bottomMargin = dp(10) }
                 }
                 card.addView(iv); ImageLoader.into(iv, a.imageUrl, a.link)
             }
             val textCol = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                // Weight only in horizontal (list) cards: in a vertical
+                // card weight applies to height and inflates the item.
+                layoutParams = if (listMode) LinearLayout.LayoutParams(0, -2, 1f)
+                    else LinearLayout.LayoutParams(-1, -2)
             }
             textCol.addView(TextView(this@MainActivity).apply {
                 val when_ = if (a.published > 0) DateUtils.getRelativeTimeSpanString(a.published) else ""
                 text = "${if (a.read) "" else "● "}${a.feedTitle} · $when_${if (a.starred) "  ★" else ""}"
                 setTextColor(if (a.read) C.overlay else C.green); textSize = 12f
+                isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
             })
             textCol.addView(TextView(this@MainActivity).apply {
                 text = a.title; setTextColor(if (a.read) C.subtext else C.text)
                 textSize = if (compact) 15f else 17f
                 if (!a.read) setTypeface(null, Typeface.BOLD); setPadding(0, dp(4), 0, dp(4))
-                if (compact) maxLines = 2
+                maxLines = if (compact) 2 else 3
+                ellipsize = android.text.TextUtils.TruncateAt.END
             })
             if (!compact) {
                 val ex = FeedEngine.excerpt(a.bodyHtml)

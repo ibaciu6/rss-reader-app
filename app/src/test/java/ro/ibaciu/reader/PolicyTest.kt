@@ -57,5 +57,10 @@ fun main() {
     check(ArticleLinks.find(html, "Trailer") == "https://y/t")
     check(ArticleLinks.find(html, "Magnet") == null)
 
+    check(LayoutPolicy.textColWeight(listMode = true) == 1f)
+    check(LayoutPolicy.textColWeight(listMode = false) == 0f)
+    check(LayoutPolicy.cardImageHeightDp in 120..200)
+    check(LayoutPolicy.toolbarHeightDp >= LayoutPolicy.topButtonDp)
+
     println("policy tests OK")
 }
