@@ -29,5 +29,15 @@ fun main() {
     check(PointerPolicy.edgeScrollPx(PointerPolicy.Pos(500f, 1070f), 1, 1080, 2f) > 0)
     check(PointerPolicy.edgeScrollPx(PointerPolicy.Pos(500f, 10f), -1, 1080, 2f) < 0)
 
+    // Image URLs: relative/protocol-relative resolve, data: skipped.
+    check(ImageUrlPolicy.resolve("//cdn.example.com/a.jpg", "") ==
+        "https://cdn.example.com/a.jpg")
+    check(ImageUrlPolicy.resolve("/img/a.jpg", "https://example.com/post/1") ==
+        "https://example.com/img/a.jpg")
+    check(ImageUrlPolicy.resolve("http://example.com/a.jpg", "") ==
+        "http://example.com/a.jpg")
+    check(ImageUrlPolicy.resolve("data:image/png;base64,xx", "") == null)
+    check(ImageUrlPolicy.resolve("", "https://example.com/") == null)
+
     println("policy tests OK")
 }

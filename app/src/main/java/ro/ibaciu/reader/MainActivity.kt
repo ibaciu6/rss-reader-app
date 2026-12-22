@@ -831,8 +831,19 @@ class MainActivity : Activity() {
             text = listOf(a.author, when_.toString()).filter { it.isNotBlank() }.joinToString(" · ")
             setTextColor(C.subtext); textSize = 13f; setPadding(0, dp(8), 0, dp(14))
         })
+        // Hero image when the feed provides one outside the body.
+        if (a.imageUrl.isNotBlank() && !a.bodyHtml.contains(a.imageUrl)) {
+            val hero = ImageView(this).apply {
+                adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+                    .apply { bottomMargin = dp(14) }
+            }
+            col.addView(hero); ImageLoader.into(hero, a.imageUrl, a.link)
+        }
         col.addView(TextView(this).apply {
-            text = Html.fromHtml(a.bodyHtml, Html.FROM_HTML_MODE_COMPACT)
+            val maxW = (resources.displayMetrics.widthPixels - dp(36)).coerceAtLeast(dp(200))
+            text = Html.fromHtml(a.bodyHtml, Html.FROM_HTML_MODE_COMPACT,
+                ImageLoader.getter(this, a.link, maxW), null)
             setTextColor(C.text); textSize = 17f; setLineSpacing(0f, 1.35f)
             movementMethod = android.text.method.LinkMovementMethod.getInstance()
         })
