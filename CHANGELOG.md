@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.2] - 2026-12-22
+- Article toolbar fits the screen: compact weighted icon actions
+  (back/star/original/share/A-/A+/prev/next), no cut-off buttons;
+  Play/Trailer and Magnet/IMDb/TMDb/EpGuides as native button rows.
+- Generated Play/Trailer/IMDb/TMDb/EpGuides/Magnet anchors stripped
+  from the article body (no duplicate concatenated links).
+- Hero/body images hidden/collapsed until loaded (no empty blocks).
+- BACK intercept shows the feed sidebar from article/list; BACK in
+  the sidebar closes it, an immediate second BACK exits.
+
 ## [0.4.1] - 2026-12-22
 - Fix broken card layout: weighted text column inside vertical cards
   inflated items to full screen (title/meta below the fold); card image

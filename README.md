@@ -28,8 +28,9 @@ key for every release — never lose/rotate it).
 - Fire TV remote: D-pad Up/Down jumps between articles (selected card
   has a mauve ring), OK opens, Left/MENU opens nav, hold MENU for the
   virtual pointer (OK taps, BACK exits). In an article D-pad scrolls
-  and Left/Right move to the previous/next article. BACK is layered:
-  pointer, nav, article, search, top bar, then exit.
+  and Left/Right move to the previous/next article. BACK shows the feed sidebar (from article or list);
+  BACK in the sidebar closes it and an immediate second BACK exits.
+  Pointer mode BACK exits the pointer first.
 - Original implementation; UI patterns are generic reader conventions
   (drawer, unread counts, cards). No third-party code/assets/branding.
 
