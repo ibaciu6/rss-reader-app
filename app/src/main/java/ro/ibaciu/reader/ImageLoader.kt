@@ -88,7 +88,15 @@ object ImageLoader {
             level.setBounds(0, 0, maxWidthPx, maxWidthPx * 9 / 16)
             val url = ImageUrlPolicy.resolve(src, base) ?: return@ImageGetter level
             fetch(url) { bmp ->
-                if (bmp == null) return@fetch
+                if (bmp == null) {
+                    // Collapse the placeholder: a failed body image
+                    // must not leave a large empty block.
+                    placeholder.setBounds(0, 0, 1, 1)
+                    level.setBounds(0, 0, 1, 1)
+                    tv.invalidate(); tv.requestLayout()
+                    val t0 = tv.text; tv.text = t0
+                    return@fetch
+                }
                 val w = minOf(maxWidthPx, bmp.width).coerceAtLeast(1)
                 val h = (bmp.height.toLong() * w / bmp.width).toInt().coerceAtLeast(1)
                 val d = BitmapDrawable(tv.resources, bmp)

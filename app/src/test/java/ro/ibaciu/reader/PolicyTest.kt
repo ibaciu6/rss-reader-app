@@ -62,5 +62,26 @@ fun main() {
     check(LayoutPolicy.cardImageHeightDp in 120..200)
     check(LayoutPolicy.toolbarHeightDp >= LayoutPolicy.topButtonDp)
 
+    // Generated action anchors are stripped from the body (native
+    // buttons replace them); ordinary article links survive.
+    val body = "<p><a href='https://x/p'>▶ Play</a><a href='https://x/t'>Trailer</a></p>" +
+        "<p><a href='https://x/i'>IMDb</a><a href='https://x/m'>TMDb</a></p>" +
+        "<p>Read <a href='https://example.com/a'>this article</a> and " +
+        "<a href='https://example.com/ps'>PlayStation news</a>.</p>"
+    val stripped = ArticleLinks.strip(body)
+    check(!stripped.contains("Play</a>") && !stripped.contains("Trailer"))
+    check(!stripped.contains("IMDb") && !stripped.contains("TMDb"))
+    check(stripped.contains("this article") && stripped.contains("PlayStation news"))
+    check(ArticleLinks.find(body, "IMDb") == "https://x/i")
+    check(ArticleLinks.find(body, "Play") == "https://x/p")
+
+    // BACK shows the feed sidebar; closing it arms exit.
+    check(BackPolicy.next("root", false) == "openNav")
+    check(BackPolicy.next("root", true) == "exit")
+    check(BackPolicy.next("article", false) == "articleToNav")
+    check(BackPolicy.next("nav", false) == "closeNav")
+    check(BackPolicy.next("pointer", false) == "exitPointer")
+    check(BackPolicy.next("search", false) == "clearSearch")
+
     println("policy tests OK")
 }

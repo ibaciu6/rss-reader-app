@@ -109,14 +109,41 @@ object FontPolicy {
     fun size(i: Int) = sizes[clampIndex(i)]
 }
 object ArticleLinks {
-    /** Play/Trailer hrefs generated into streaming feed bodies. */
+    /** Action hrefs generated into streaming feed bodies. They are
+     *  rendered as native buttons, so the anchors must be stripped
+     *  from the body or they duplicate as concatenated links
+     *  ("PlayTrailer", "IMDbTMDb") under the poster. */
+    val labels = listOf("Play", "Trailer", "Magnet", "IMDb", "TMDb", "EpGuides")
+    private val anchor = Regex("""<a[^>]+href=["']([^"']+)["'][^>]*>(.*?)</a>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    fun normalize(text: String): String = text.replace(Regex("<[^>]+>"), "")
+        .replace("▶", "").replace("&nbsp;", " ").trim()
     fun find(html: String, label: String): String? =
-        Regex("""<a[^>]+href=["']([^"']+)["'][^>]*>(.*?)</a>""",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .findAll(html).firstOrNull {
-                it.groupValues[2].replace(Regex("<[^>]+>"), "").trim()
-                    .contains(label, ignoreCase = true)
-            }?.groupValues?.get(1)?.replace("&amp;", "&")
+        anchor.findAll(html).firstOrNull {
+            normalize(it.groupValues[2]).equals(label, ignoreCase = true)
+        }?.groupValues?.get(1)?.replace("&amp;", "&")
+    fun strip(html: String): String {
+        var out = anchor.replace(html) { m ->
+            if (labels.any { normalize(m.groupValues[2]).equals(it, true) }) "" else m.value
+        }
+        // Drop wrappers left empty by stripping (button rows).
+        out = out.replace(Regex("""<(p|div)[^>]*>\s*(<br\s*/?>)?\s*</\1>""",
+            RegexOption.IGNORE_CASE), "")
+        return out
+    }
+}
+
+/** Pure BACK layering: BACK surfaces the feed sidebar instead of
+ *  exiting; closing the sidebar arms a short exit window so a
+ *  second BACK really leaves. */
+object BackPolicy {
+    fun next(state: String, exitArmed: Boolean): String = when (state) {
+        "pointer" -> "exitPointer"
+        "nav" -> "closeNav"
+        "article" -> "articleToNav"
+        "search" -> "clearSearch"
+        else -> if (exitArmed) "exit" else "openNav"
+    }
 }
 
 class MainActivity : Activity() {
@@ -141,6 +168,7 @@ class MainActivity : Activity() {
     private var sortNewest = true
     private var fontIndex = 2
     private var refreshing = false
+    private var backExitArmedUntil = 0L
     private lateinit var progress: ProgressBar
     private lateinit var emptyView: TextView
 
@@ -715,27 +743,35 @@ class MainActivity : Activity() {
     }
 
     /** Layered BACK, intercepted before the focused view (search
-     *  field, article links) can swallow it. Returns true when a
-     *  layer was closed; false means "really leave". On TV the first
-     *  BACK at the root list surfaces the top bar (like the player's
-     *  toolbar) instead of exiting; BACK there exits. */
+     *  field, article links) can swallow it. BACK shows the feed
+     *  sidebar (from article or list); BACK in the sidebar closes
+     *  it and arms exit, so an immediate second BACK leaves. */
     private fun handleBack(): Boolean {
-        when {
-            pointerMode -> exitPointerMode()
-            navPanel.visibility == View.VISIBLE -> {
+        val state = when {
+            pointerMode -> "pointer"
+            navPanel.visibility == View.VISIBLE -> "nav"
+            articlePanel.visibility == View.VISIBLE -> "article"
+            currentFocus === searchBox || query.isNotEmpty() -> "search"
+            else -> "root"
+        }
+        when (BackPolicy.next(state, SystemClock.uptimeMillis() < backExitArmedUntil)) {
+            "exitPointer" -> exitPointerMode()
+            "closeNav" -> {
                 navPanel.visibility = View.GONE
+                backExitArmedUntil = SystemClock.uptimeMillis() + 2500
                 if (articlePanel.visibility == View.VISIBLE) articlePanel.requestFocus()
                 else focusList()
+                Toast.makeText(this, "BACK again to exit", Toast.LENGTH_SHORT).show()
             }
-            articlePanel.visibility == View.VISIBLE -> closeArticle()
-            currentFocus === searchBox || query.isNotEmpty() -> {
+            "articleToNav" -> {
+                articlePanel.visibility = View.GONE; current = null
+                render(); toggleNav()
+            }
+            "clearSearch" -> {
                 if (query.isNotEmpty()) searchBox.setText("")
                 focusList()
             }
-            isTv && topButtons.none { it === currentFocus } -> {
-                topButtons.firstOrNull()?.requestFocus()
-                Toast.makeText(this, "BACK again to exit", Toast.LENGTH_SHORT).show()
-            }
+            "openNav" -> toggleNav()
             else -> return false
         }
         return true
@@ -980,46 +1016,64 @@ class MainActivity : Activity() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(16), dp(18), dp(32))
         }
+        // Compact weighted actions: every button fits the phone
+        // width (no horizontal scroll, nothing cut off at the edge).
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fun action(label: String, onClick: () -> Unit) =
-            button(label, onClick).apply { tag = "articleAction" }
-        actions.addView(action("← Back") { closeArticle() })
-        actions.addView(action(if (a.starred) "★" else "☆") {
+        fun action(label: String, weight: Float = 1f, desc: String = label,
+                   onClick: () -> Unit) =
+            button(label, onClick).apply {
+                tag = "articleAction"; contentDescription = desc
+                minWidth = 0; minHeight = dp(48); textSize = 15f
+                setPadding(dp(2), 0, dp(2), 0); isSingleLine = true
+                layoutParams = LinearLayout.LayoutParams(0, dp(48), weight)
+                    .apply { rightMargin = dp(4) }
+            }
+        actions.addView(action("←", 0.8f, "Back") { closeArticle() })
+        actions.addView(action(if (a.starred) "★" else "☆", 0.8f, "Star") {
             a.starred = !a.starred; store.setStarred(a.id, a.starred); openArticle(a)
         })
-        actions.addView(action("Open original") {
+        actions.addView(action("↗ Original", 1.7f, "Open original") {
             if (a.link.isNotBlank()) startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(a.link)))
         })
-        actions.addView(action("Share") {
+        actions.addView(action("⤴", 0.8f, "Share") {
             startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_SUBJECT, a.title)
                 putExtra(Intent.EXTRA_TEXT, "${a.title}\n${a.link}")
             }, "Share article"))
         })
-        actions.addView(action("A-") {
+        actions.addView(action("A-", 0.8f, "Smaller font") {
             fontIndex = FontPolicy.clampIndex(fontIndex - 1); savePrefs(); openArticle(a)
         })
-        actions.addView(action("A+") {
+        actions.addView(action("A+", 0.8f, "Larger font") {
             fontIndex = FontPolicy.clampIndex(fontIndex + 1); savePrefs(); openArticle(a)
         })
-        actions.addView(action("‹ Prev") { stepArticle(-1) })
-        actions.addView(action("Next ›") { stepArticle(1) })
-        val actionsScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false; addView(actions)
-        }
-        col.addView(actionsScroll)
+        actions.addView(action("‹", 0.7f, "Previous article") { stepArticle(-1) })
+        actions.addView(action("›", 0.7f, "Next article") { stepArticle(1) })
+        col.addView(actions)
         val play = ArticleLinks.find(a.bodyHtml, "Play")
         val trailer = ArticleLinks.find(a.bodyHtml, "Trailer")
         if (play != null || trailer != null) {
             val watch = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0)
             }
-            play?.let { url -> watch.addView(action("▶ Play") {
+            play?.let { url -> watch.addView(action("▶ Play", 1f) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }) }
-            trailer?.let { url -> watch.addView(action("Trailer") {
+            trailer?.let { url -> watch.addView(action("Trailer", 1f) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }) }
             col.addView(watch)
+        }
+        val secondary = listOf("Magnet", "IMDb", "TMDb", "EpGuides")
+            .mapNotNull { label -> ArticleLinks.find(a.bodyHtml, label)?.let { label to it } }
+        if (secondary.isNotEmpty()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0)
+            }
+            secondary.forEach { (label, url) ->
+                row.addView(action(label, 1f) {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) })
+            }
+            col.addView(row)
         }
         col.addView(TextView(this).apply {
             text = "${a.folder} · ${a.feedTitle}"; setTextColor(C.blue); textSize = 13f
@@ -1036,6 +1090,9 @@ class MainActivity : Activity() {
         // Hero image when the feed provides one outside the body.
         if (a.imageUrl.isNotBlank() && !a.bodyHtml.contains(a.imageUrl)) {
             val hero = ImageView(this).apply {
+                // Hidden until a bitmap actually loads: a failed hero
+                // must not leave a large empty placeholder block.
+                visibility = View.GONE
                 adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
                 maxHeight = dp(320)
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
@@ -1045,7 +1102,7 @@ class MainActivity : Activity() {
         }
         col.addView(TextView(this).apply {
             val maxW = (resources.displayMetrics.widthPixels - dp(36)).coerceAtLeast(dp(200))
-            text = Html.fromHtml(a.bodyHtml, Html.FROM_HTML_MODE_COMPACT,
+            text = Html.fromHtml(ArticleLinks.strip(a.bodyHtml), Html.FROM_HTML_MODE_COMPACT,
                 ImageLoader.getter(this, a.link, maxW), null)
             setTextColor(C.text); textSize = FontPolicy.size(fontIndex); setLineSpacing(0f, 1.35f)
             movementMethod = android.text.method.LinkMovementMethod.getInstance()
