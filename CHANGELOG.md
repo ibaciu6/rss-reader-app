@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.1] - 2026-12-22
+- Article images now load (Fire TV + phone): Html.ImageGetter with
+  async download, memory cache, downsampling, placeholder, hero image,
+  relative/protocol-relative URL resolution, cleartext feed images.
+
 ## [0.3.0] - 2026-12-21
 - Fire TV D-pad selection fixed: the selected article card itself is
   highlighted (mauve ring) and D-pad Up/Down jumps item to item

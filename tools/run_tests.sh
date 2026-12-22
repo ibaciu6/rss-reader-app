@@ -7,6 +7,7 @@ SDK="${ANDROID_HOME:-$PWD/toolchain/android-sdk}"
 "$PWD/toolchain/kotlinc/bin/kotlinc" -classpath "$SDK/platforms/android-34/android.jar" \
   -jvm-target 17 -d /tmp/reader-classes.jar \
   app/src/main/java/ro/ibaciu/reader/FeedEngine.kt \
+  app/src/main/java/ro/ibaciu/reader/ImageLoader.kt \
   app/src/main/java/ro/ibaciu/reader/MainActivity.kt
 echo "compile OK"
 "$PWD/toolchain/kotlinc/bin/kotlinc" -classpath /tmp/reader-classes.jar \
