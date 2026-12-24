@@ -76,6 +76,29 @@ fun main() {
     check(ArticleLinks.find(body, "IMDb") == "https://x/i")
     check(ArticleLinks.find(body, "Play") == "https://x/p")
 
+    // PNG buttons: label only in img alt (feeds/buttons/ src).
+    fun png(label: String, file: String, href: String) =
+        "<a href='$href' target='_blank'><img src=" +
+        "'https://ibaciu6.github.io/rss-generator/feeds/buttons/$file.png' " +
+        "alt='$label' width='180' height='64'></a>"
+    val pngBody = "<p>" + png("▶ Play", "play", "https://x/play?a=1&amp;b=2") +
+        png("Trailer", "trailer", "https://x/t") + "</p><p>" +
+        png("Magnet", "magnet", "magnet:?xt=1") +
+        png("IMDb", "imdb", "https://x/i") +
+        png("TMDb", "tmdb", "https://x/m") +
+        png("EpGuides", "epguides", "https://x/e") + "</p>" +
+        "<p><a href='https://example.com/photo'>" +
+        "<img src='https://example.com/play.jpg' alt='Play'></a> keep</p>"
+    check(ArticleLinks.find(pngBody, "Play") == "https://x/play?a=1&b=2")
+    check(ArticleLinks.find(pngBody, "Trailer") == "https://x/t")
+    check(ArticleLinks.find(pngBody, "Magnet") == "magnet:?xt=1")
+    check(ArticleLinks.find(pngBody, "IMDb") == "https://x/i")
+    check(ArticleLinks.find(pngBody, "TMDb") == "https://x/m")
+    check(ArticleLinks.find(pngBody, "EpGuides") == "https://x/e")
+    val pngStripped = ArticleLinks.strip(pngBody)
+    check(!pngStripped.contains("feeds/buttons/"))
+    check(pngStripped.contains("example.com/photo") && pngStripped.contains("keep"))
+
     // BACK shows the feed sidebar; closing it arms exit.
     check(BackPolicy.next("root", false) == "openNav")
     check(BackPolicy.next("root", true) == "exit")
