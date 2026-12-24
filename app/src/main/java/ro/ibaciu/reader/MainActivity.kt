@@ -202,13 +202,27 @@ object ArticleLinks {
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     fun normalize(text: String): String = text.replace(Regex("<[^>]+>"), "")
         .replace("▶", "").replace("&nbsp;", " ").trim()
+    private val buttonImg = Regex(
+        """<img[^>]+src=["'][^"']*/feeds/buttons/[^"']*["'][^>]*>""",
+        RegexOption.IGNORE_CASE)
+    private val altAttr = Regex("""alt=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+    /** Visible text label, or — for generated PNG buttons, whose
+     *  label lives only in the img alt — that alt text. Guarded by
+     *  the feeds/buttons/ src so an article image whose alt happens
+     *  to read "Play" is never claimed or stripped. */
+    fun labelOf(inner: String): String {
+        val text = normalize(inner)
+        if (text.isNotEmpty()) return text
+        val img = buttonImg.find(inner)?.value ?: return ""
+        return normalize(altAttr.find(img)?.groupValues?.get(1) ?: "")
+    }
     fun find(html: String, label: String): String? =
         anchor.findAll(html).firstOrNull {
-            normalize(it.groupValues[2]).equals(label, ignoreCase = true)
+            labelOf(it.groupValues[2]).equals(label, ignoreCase = true)
         }?.groupValues?.get(1)?.replace("&amp;", "&")
     fun strip(html: String): String {
         var out = anchor.replace(html) { m ->
-            if (labels.any { normalize(m.groupValues[2]).equals(it, true) }) "" else m.value
+            if (labels.any { labelOf(m.groupValues[2]).equals(it, true) }) "" else m.value
         }
         // Drop wrappers left empty by stripping (button rows).
         out = out.replace(Regex("""<(p|div)[^>]*>\s*(<br\s*/?>)?\s*</\1>""",

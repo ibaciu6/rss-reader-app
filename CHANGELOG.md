@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1] - 2026-12-24
+- Fix Play/Trailer/Magnet/IMDb/TMDb/EpGuides buttons: rss-generator
+  now emits them as PNGs with the label only in the img alt text, so
+  extraction reads the alt (guarded by the feeds/buttons/ src).
+  Native buttons and card chips return; dead PNGs no longer leak
+  into the article body.
+
 ## [0.9.0] - 2026-12-22
 - Tranche 3 (all, generic patterns): tags (article toolbar/long-press,
   sidebar section with counts), saved searches (💾 by the search box,
