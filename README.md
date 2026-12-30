@@ -29,14 +29,18 @@ key for every release — never lose/rotate it).
   Play and Trailer chips on movie cards). Movie/episode articles
   show the poster, then large coloured ▶ Play/Trailer buttons under
   it and smaller coloured Magnet/IMDb/TMDb/EpGuides under those.
-- ⚙ Options: grouping by feed/date with
-  collapsible headers, unread-only, newest/oldest sort, opt-in
-  scroll-marks-read, themes (Catppuccin Mocha, Midnight OLED, Slate,
-  Light), listen speed, background refresh (off/1h/3h/6h, unmetered
-  option, notifications only for opted-in folders) — global and
-  sticky across feeds. Article toolbar: star, read/unread, listen
-  (text-to-speech), share, open original, A-/A+ font size (sticky),
-  prev/next, Play (opens rss-player-app when installed)/Trailer.
+- ⚙ Options: grouped icon rows (View / Reading / Background /
+  Library / Data); every value setting is a drop-down showing its
+  current value — grouping by feed/date, unread-only, newest/oldest
+  sort, opt-in scroll-marks-read, themes (Catppuccin Mocha,
+  Midnight OLED, Slate, Light), article font, listen speed,
+  background refresh (off/1h/3h/6h, unmetered option, notifications
+  only for opted-in folders), image cache cap, widget — global and
+  sticky across feeds, no tap-to-cycle. Article top buttons are
+  large icon+label buttons over two rows on phones: back, star,
+  open original, share, A-/A+ font size (sticky), read/unread,
+  listen (text-to-speech), prev/next; Play (opens rss-player-app
+  when installed)/Trailer stay coloured under the poster.
 - Fire TV remote: D-pad Up/Down jumps between articles (selected card
   has a mauve ring), OK opens, Left/MENU opens nav, hold MENU for the
   virtual pointer (OK taps, BACK exits). In an article D-pad scrolls
