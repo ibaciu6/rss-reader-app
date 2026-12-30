@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.2] - 2026-12-30
+- List is now the default layout (one-time migration from the old
+  Card default; afterwards the chosen layout stays sticky), with a
+  layout drop-down (Card / List / Compact / Magazine) beside the
+  status line and a matching chooser in Options.
+- Movie/episode items look like Inoreader: poster first, then large
+  coloured ▶ Play / Trailer buttons under the poster, smaller
+  coloured Magnet / IMDb / TMDb / EpGuides under those, then the
+  synopsis. Exactly one poster (the in-body copy is stripped).
+- BACK closes exactly one layer: with the feed sidebar open it
+  collapses only the sidebar (an article underneath stays open);
+  in an article it closes only the article; at the root it exits.
+  The "BACK again to exit" double-press is gone.
+
 ## [0.9.1] - 2026-12-24
 - Fix Play/Trailer/Magnet/IMDb/TMDb/EpGuides buttons: rss-generator
   now emits them as PNGs with the label only in the img alt text, so

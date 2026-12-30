@@ -40,10 +40,19 @@ fun main() {
     check(ImageUrlPolicy.resolve("", "https://example.com/") == null)
 
     // Tranche 1: layout cycle, swipe, font, Play/Trailer links.
+    // List is the default layout; drop-down position maps both ways.
+    check(LayoutPolicy.defaultLayout == "list")
+    check(LayoutPolicy.normalize(null) == "list")
+    check(LayoutPolicy.normalize("bogus") == "list")
+    check(LayoutPolicy.normalize("card") == "card")
     check(LayoutPolicy.next("card") == "list")
     check(LayoutPolicy.next("compact") == "magazine")
     check(LayoutPolicy.next("magazine") == "card")
-    check(LayoutPolicy.normalize("bogus") == "card")
+    check(LayoutPolicy.labels == listOf("Card", "List", "Compact", "Magazine"))
+    check(LayoutPolicy.indexOf("list") == 1)
+    check(LayoutPolicy.at(1) == "list")
+    check(LayoutPolicy.at(99) == "magazine" && LayoutPolicy.at(-1) == "card")
+    check(LayoutPolicy.layouts.all { LayoutPolicy.at(LayoutPolicy.indexOf(it)) == it })
     check(SwipePolicy.action(200f, 10f, 72f) == "read")
     check(SwipePolicy.action(-200f, 10f, 72f) == "star")
     check(SwipePolicy.action(200f, 200f, 72f) == null)
@@ -99,13 +108,42 @@ fun main() {
     check(!pngStripped.contains("feeds/buttons/"))
     check(pngStripped.contains("example.com/photo") && pngStripped.contains("keep"))
 
-    // BACK shows the feed sidebar; closing it arms exit.
-    check(BackPolicy.next("root", false) == "openNav")
-    check(BackPolicy.next("root", true) == "exit")
-    check(BackPolicy.next("article", false) == "articleToNav")
-    check(BackPolicy.next("nav", false) == "closeNav")
-    check(BackPolicy.next("pointer", false) == "exitPointer")
-    check(BackPolicy.next("search", false) == "clearSearch")
+    // BACK closes exactly one layer: sidebar over an article
+    // collapses only the sidebar, article BACK closes only the
+    // article, root BACK exits (no double-BACK arming).
+    check(BackPolicy.next("root") == "exit")
+    check(BackPolicy.next("article") == "closeArticle")
+    check(BackPolicy.next("nav") == "closeNav")
+    check(BackPolicy.next("pointer") == "exitPointer")
+    check(BackPolicy.next("search") == "clearSearch")
+    check(BackPolicy.next("image") == "closeImage")
+
+    // Coloured buttons match the feed/Inoreader colours.
+    check(ActionButtonPolicy.colorHex("Play") == "#A6E3A1")
+    check(ActionButtonPolicy.colorHex("Trailer") == "#CBA6F7")
+    check(ActionButtonPolicy.colorHex("Magnet") == "#FAB387")
+    check(ActionButtonPolicy.colorHex("IMDb") == "#F9E2AF")
+    check(ActionButtonPolicy.colorHex("TMDb") == "#89B4FA")
+    check(ActionButtonPolicy.colorHex("EpGuides") == "#94E2D5")
+    check(ActionButtonPolicy.isPrimary("Play") && ActionButtonPolicy.isPrimary("Trailer"))
+    check(!ActionButtonPolicy.isPrimary("IMDb"))
+    check(ActionButtonPolicy.displayLabel("Play") == "▶ Play")
+    check(ActionButtonPolicy.displayLabel("Trailer") == "Trailer")
+
+    // Poster stripped from the body when shown as hero: wrapped in
+    // the Play anchor, TMDb size variant, PNG buttons untouched,
+    // unrelated images kept.
+    val posterBody = "<p><a href='https://x/play'>" +
+        "<img src='https://image.tmdb.org/t/p/w342/abc.jpg' alt='Poster'></a></p>" +
+        png("▶ Play", "play", "https://x/play") +
+        "<p>Synopsis <img src='https://example.com/still.jpg'></p>"
+    val noPoster = ArticleLinks.stripPoster(
+        posterBody, "https://image.tmdb.org/t/p/w500/abc.jpg")
+    check(!noPoster.contains("abc.jpg"))
+    check(noPoster.contains("feeds/buttons/play.png"))
+    check(noPoster.contains("still.jpg") && noPoster.contains("Synopsis"))
+    check(ArticleLinks.stripPoster(posterBody, "") == posterBody)
+    check(ArticleLinks.stripPoster(posterBody, "https://x/other.jpg") == posterBody)
 
     // Tranche 2: grouping, magazine columns, themes, bg, TTS.
     check(GroupPolicy.next("none") == "feed")
