@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.5] - 2026-12-30
+- Options fixes: the Theme label no longer wraps vertically
+  ("Catppuccin Mocha" was crushing it) — label and drop-down now
+  share each row by bounded weights and ellipsize inside them, so
+  long labels/values (Background refresh, folder names) cannot
+  squeeze each other. Options stays open until Close is tapped:
+  picking a value, changing theme (rebuilds and reopens Options),
+  or opening an action's sub-dialog returns to Options. Close is
+  now a styled "✕ Close" button in a themed footer instead of the
+  stock grey dialog button bar.
+
 ## [0.9.4] - 2026-12-30
 - Options redesigned: grouped sections (View / Reading /
   Background / Library / Data) with an icon per row, and every

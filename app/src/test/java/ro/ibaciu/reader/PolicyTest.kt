@@ -196,6 +196,12 @@ fun main() {
     check(!OptionsPolicy.sortAt(OptionsPolicy.sortIndex(false)))
     check(OptionsPolicy.widgetAt(OptionsPolicy.widgetIndex(true)))
     check(!OptionsPolicy.widgetAt(OptionsPolicy.widgetIndex(false)))
+    // Options rows bounded both sides: long values cannot crush labels
+    check(OptionsPolicy.labelWeight > 0f && OptionsPolicy.spinnerWeight > 0f)
+    check(OptionsPolicy.labelWeight + OptionsPolicy.spinnerWeight > 1f)
+    check(OptionsPolicy.labelMaxLines == 2)
+    check(OptionsPolicy.closeLabel.contains("✕"))
+    check(OptionsPolicy.keepOpenUntilClose)
     check(GroupPolicy.labels == listOf("None", "By feed", "By date"))
     check(GroupPolicy.modes.all { GroupPolicy.at(GroupPolicy.indexOf(it)) == it })
     check(ThemePolicy.names.all { ThemePolicy.at(ThemePolicy.indexOf(it)) == it })

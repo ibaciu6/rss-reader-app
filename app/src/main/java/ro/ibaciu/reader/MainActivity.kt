@@ -307,6 +307,16 @@ object OptionsPolicy {
     val widgetLabels = listOf("Unread only", "All articles")
     fun widgetIndex(unreadOnly: Boolean) = if (unreadOnly) 0 else 1
     fun widgetAt(index: Int) = index.coerceIn(0, 1) == 0
+    // Row layout bounds: label and value share the row by weight so a
+    // long value ("Catppuccin Mocha", a folder name) can never crush
+    // the label to one character wide; both ellipsize inside bounds.
+    const val labelWeight = 0.9f
+    const val spinnerWeight = 1.3f
+    const val labelMaxLines = 2
+    const val closeLabel = "✕  Close"
+    // Options stays open until Close (or BACK/outside tap): picking a
+    // value or an action never dismisses it; theme rebuild reopens it.
+    const val keepOpenUntilClose = true
 }
 
 /** Article top actions: large icon+label buttons, wrapped over
@@ -988,15 +998,19 @@ class MainActivity : Activity() {
         fun iconView(icon: String) = TextView(this).apply {
             text = icon; setTextColor(C.mauve); textSize = 20f
             gravity = Gravity.CENTER; background = rounded(C.surface, 12)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-                .apply { rightMargin = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                .apply { rightMargin = dp(10) }
         }
         fun labelView(label: String, subtitle: String?) =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    0, -2, OptionsPolicy.labelWeight)
                 addView(TextView(this@MainActivity).apply {
                     text = label; setTextColor(C.text); textSize = 16f
+                    maxLines = OptionsPolicy.labelMaxLines
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, 0, dp(8), 0)
                 })
                 if (subtitle != null) addView(TextView(this@MainActivity).apply {
                     text = subtitle; setTextColor(C.subtext); textSize = 13f
@@ -1018,8 +1032,8 @@ class MainActivity : Activity() {
                 contentDescription = label
                 isFocusable = true; isFocusableInTouchMode = false
                 background = focusableBg(C.surface)
-                minimumWidth = dp(84)
-                layoutParams = LinearLayout.LayoutParams(-2, dp(52))
+                layoutParams = LinearLayout.LayoutParams(
+                    0, dp(52), OptionsPolicy.spinnerWeight)
                 adapter = object : ArrayAdapter<String>(
                     this@MainActivity, android.R.layout.simple_spinner_item, labels) {
                     override fun getView(pos: Int, convert: View?, parent: ViewGroup): View =
@@ -1055,7 +1069,7 @@ class MainActivity : Activity() {
                 contentDescription = label
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
                     .apply { bottomMargin = dp(6) }
-                setOnClickListener { dialog.dismiss(); onClick() }
+                setOnClickListener { onClick() }
             }
             row.addView(iconView(icon)); row.addView(labelView(label, subtitle))
             row.addView(TextView(this).apply {
@@ -1101,8 +1115,11 @@ class MainActivity : Activity() {
             if (chosen != themeName) {
                 themeName = chosen; ThemePolicy.apply(themeName); savePrefs()
                 dialog.dismiss()
-                // Rebuild so every surface picks up the palette.
+                // Rebuild so every surface picks up the palette, then
+                // reopen Options (new palette) — it stays open until
+                // Close is tapped, like every other setting.
                 setContentView(buildUi()); render(); focusList()
+                showOptions()
                 Toast.makeText(this, ThemePolicy.label(themeName),
                     Toast.LENGTH_SHORT).show()
             }
@@ -1205,6 +1222,26 @@ class MainActivity : Activity() {
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(C.base); addView(col)
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        }
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setBackgroundColor(C.mantle); setPadding(dp(16), dp(10), dp(16), dp(10))
+            addView(Button(this@MainActivity).apply {
+                text = OptionsPolicy.closeLabel; setTextColor(C.green)
+                textSize = 16f; isAllCaps = false
+                background = focusableBg(C.surface)
+                isFocusable = true; isFocusableInTouchMode = false
+                contentDescription = "Close options"
+                minimumWidth = dp(128)
+                layoutParams = LinearLayout.LayoutParams(-2, dp(52))
+                setOnClickListener { dialog.dismiss() }
+            })
+        }
+        val shell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(C.base)
+            addView(scroll); addView(footer)
         }
         dialog = AlertDialog.Builder(this)
             .setCustomTitle(TextView(this).apply {
@@ -1212,8 +1249,7 @@ class MainActivity : Activity() {
                 setTypeface(null, Typeface.BOLD)
                 setBackgroundColor(C.mantle); setPadding(dp(20), dp(16), dp(20), dp(16))
             })
-            .setView(scroll)
-            .setNegativeButton("Close", null)
+            .setView(shell)
             .create()
         dialog.show()
     }
