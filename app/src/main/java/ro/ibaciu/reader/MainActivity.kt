@@ -524,7 +524,9 @@ class MainActivity : Activity() {
                     textSize = 16f; setPadding(dp(14), dp(12), dp(14), dp(12))
                 }
             }
-            setSelection(LayoutPolicy.indexOf(layoutMode))
+            // Qualified: ViewGroup.getLayoutMode() (Int) would
+            // otherwise shadow the activity's layoutMode field.
+            setSelection(LayoutPolicy.indexOf(this@MainActivity.layoutMode))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
                     parent: AdapterView<*>?, view: View?, pos: Int, id: Long,
@@ -532,7 +534,7 @@ class MainActivity : Activity() {
                     val chosen = LayoutPolicy.at(pos)
                     // Programmatic sync fires this too; only a real
                     // change re-renders.
-                    if (chosen != layoutMode) applyLayout(chosen)
+                    if (chosen != this@MainActivity.layoutMode) applyLayout(chosen)
                 }
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             }

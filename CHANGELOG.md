@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.3] - 2026-12-30
+- Same changes as 0.9.2 below (which failed to compile in CI and
+  was never released): List default layout with drop-down, poster
+  + coloured Play/Trailer buttons under it like Inoreader, and
+  single-layer BACK. Compile fix: qualify layoutMode inside the
+  Spinner block (ViewGroup.getLayoutMode shadowed the field).
+
 ## [0.9.2] - 2026-12-30
 - List is now the default layout (one-time migration from the old
   Card default; afterwards the chosen layout stays sticky), with a
