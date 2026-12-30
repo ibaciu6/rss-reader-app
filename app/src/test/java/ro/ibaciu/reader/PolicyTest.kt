@@ -108,11 +108,11 @@ fun main() {
     check(!pngStripped.contains("feeds/buttons/"))
     check(pngStripped.contains("example.com/photo") && pngStripped.contains("keep"))
 
-    // BACK closes exactly one layer: sidebar over an article
-    // collapses only the sidebar, article BACK closes only the
-    // article, root BACK exits (no double-BACK arming).
-    check(BackPolicy.next("root") == "exit")
-    check(BackPolicy.next("article") == "closeArticle")
+    // BACK never exits: root and article BACK show the sidebar
+    // (article underneath stays open), sidebar-open BACK collapses
+    // only the sidebar (no double-BACK exit, pane untouched).
+    check(BackPolicy.next("root") == "openNav")
+    check(BackPolicy.next("article") == "openNav")
     check(BackPolicy.next("nav") == "closeNav")
     check(BackPolicy.next("pointer") == "exitPointer")
     check(BackPolicy.next("search") == "clearSearch")

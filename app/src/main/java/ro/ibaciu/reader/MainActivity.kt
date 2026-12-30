@@ -331,20 +331,20 @@ object ArticleToolbarPolicy {
         (count + columns(widthDp) - 1) / columns(widthDp)
 }
 
-/** Pure BACK layering: one BACK closes exactly one layer, topmost
- *  first, and never does two things at once. Sidebar open over an
- *  article: BACK collapses only the sidebar, the article underneath
- *  is untouched. Article open: BACK closes only the article (the
- *  sidebar does not pop open). Root: BACK exits normally — there
- *  is no "BACK again to exit" arming any more. */
+/** Pure BACK layering: one BACK does exactly one thing, topmost
+ *  layer first, and BACK never exits the app. Sidebar closed
+ *  (root list or article open): BACK shows the feed sidebar —
+ *  over an article, the article underneath stays open. Sidebar
+ *  open: BACK collapses only the sidebar, the article/list
+ *  underneath is untouched (no exiting a feed item and collapsing
+ *  the sidebar at the same time, no "BACK again to exit"). */
 object BackPolicy {
     fun next(state: String): String = when (state) {
         "image" -> "closeImage"
         "pointer" -> "exitPointer"
         "nav" -> "closeNav"
-        "article" -> "closeArticle"
         "search" -> "clearSearch"
-        else -> "exit"
+        else -> "openNav"
     }
 }
 
@@ -1584,11 +1584,12 @@ class MainActivity : Activity() {
     }
 
     /** Layered BACK, intercepted before the focused view (search
-     *  field, article links) can swallow it. One BACK closes exactly
-     *  one layer: image viewer, pointer, sidebar (only the sidebar —
-     *  an article underneath stays open), article (only the article —
-     *  the sidebar does not pop open), search. At the root BACK
-     *  exits normally; no double-BACK arming. */
+     *  field, article links) can swallow it. One BACK does exactly
+     *  one thing: image viewer closes, pointer exits, search
+     *  clears. Otherwise BACK toggles the feed sidebar and never
+     *  exits: sidebar closed (root or article) -> show it, article
+     *  underneath stays open; sidebar open -> collapse only the
+     *  sidebar, the pane underneath is untouched. */
     private fun handleBack(): Boolean {
         val state = when {
             imagePanel.visibility == View.VISIBLE -> "image"
@@ -1608,7 +1609,11 @@ class MainActivity : Activity() {
                 if (articlePanel.visibility == View.VISIBLE) articlePanel.requestFocus()
                 else focusList()
             }
-            "closeArticle" -> closeArticle()
+            "openNav" -> {
+                // Show the sidebar (over the article if one is open);
+                // the pane underneath is left exactly as it was.
+                if (navPanel.visibility != View.VISIBLE) toggleNav()
+            }
             "clearSearch" -> {
                 if (query.isNotEmpty()) searchBox.setText("")
                 focusList()

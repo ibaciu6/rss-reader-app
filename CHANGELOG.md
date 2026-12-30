@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.9.6] - 2026-12-30
+- BACK shows the feed sidebar instead of exiting: at the root
+  list and in an open article, BACK opens the sidebar (the
+  article underneath stays open); with the sidebar open, BACK
+  collapses only the sidebar and leaves the pane underneath
+  untouched. No "BACK again to exit". Image viewer, pointer
+  mode and search clearing keep their BACK layer. (Fixes the
+  0.9.2-0.9.5 behaviour where root BACK exited and article
+  BACK closed the article.)
+
 ## [0.9.5] - 2026-12-30
 - Options fixes: the Theme label no longer wraps vertically
   ("Catppuccin Mocha" was crushing it) — label and drop-down now
