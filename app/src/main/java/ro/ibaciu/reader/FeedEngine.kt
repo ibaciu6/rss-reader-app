@@ -73,6 +73,9 @@ object LibraryPolicy {
     val cacheCapsMb = listOf(16, 32, 64, 128)
     fun nextCacheCap(mb: Int): Int =
         cacheCapsMb[(cacheCapsMb.indexOf(mb).let { if (it < 0) 0 else it } + 1) % cacheCapsMb.size]
+    val cacheCapLabels get() = cacheCapsMb.map { "${it}MB" }
+    fun cacheCapIndex(mb: Int) = cacheCapsMb.indexOf(mb).let { if (it < 0) 0 else it }
+    fun cacheCapAt(index: Int) = cacheCapsMb[index.coerceIn(0, cacheCapsMb.lastIndex)]
     fun normalizeQuote(s: String): String = s.replace(Regex("\\s+"), " ").trim().take(1000)
 }
 

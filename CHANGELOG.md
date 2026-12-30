@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.9.4] - 2026-12-30
+- Options redesigned: grouped sections (View / Reading /
+  Background / Library / Data) with an icon per row, and every
+  value setting is now a drop-down showing its current value —
+  layout, group, unread only, sort, theme, article font, listen
+  speed, scroll-marks-read, background refresh, unmetered only,
+  image cache cap, widget folder/shows. No more tap-to-cycle;
+  choices apply immediately and stay sticky/global. Actions
+  (rules, feeds, OPML, backup, notify/offline folders) keep a ›
+  row with a summary.
+- Article top buttons redesigned: large icon+label buttons
+  (64dp) wrapped over two rows of five on phones (one row on
+  wide/Fire TV) instead of one crammed row of small buttons;
+  Tags/Highlight/Image row enlarged to match. Coloured
+  Play/Trailer buttons under the poster unchanged.
+
 ## [0.9.3] - 2026-12-30
 - Same changes as 0.9.2 below (which failed to compile in CI and
   was never released): List default layout with drop-down, poster

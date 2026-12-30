@@ -187,5 +187,37 @@ fun main() {
     check(LibraryPolicy.nextCacheCap(128) == 16)
     check(LibraryPolicy.normalizeQuote(" a\n  b ") == "a b")
 
+    // Options drop-downs: every value setting maps both ways,
+    // no tap-to-cycle (labels shown are the values applied).
+    check(OptionsPolicy.boolLabels == listOf("Off", "On"))
+    check(OptionsPolicy.boolIndex(true) == 1 && OptionsPolicy.boolAt(1))
+    check(OptionsPolicy.boolIndex(false) == 0 && !OptionsPolicy.boolAt(0))
+    check(OptionsPolicy.sortAt(OptionsPolicy.sortIndex(true)))
+    check(!OptionsPolicy.sortAt(OptionsPolicy.sortIndex(false)))
+    check(OptionsPolicy.widgetAt(OptionsPolicy.widgetIndex(true)))
+    check(!OptionsPolicy.widgetAt(OptionsPolicy.widgetIndex(false)))
+    check(GroupPolicy.labels == listOf("None", "By feed", "By date"))
+    check(GroupPolicy.modes.all { GroupPolicy.at(GroupPolicy.indexOf(it)) == it })
+    check(ThemePolicy.names.all { ThemePolicy.at(ThemePolicy.indexOf(it)) == it })
+    check(ThemePolicy.labels.size == ThemePolicy.names.size)
+    check(BgPolicy.hours.all { BgPolicy.at(BgPolicy.indexOf(it)) == it })
+    check(BgPolicy.labels == listOf("Off", "Every 1h", "Every 3h", "Every 6h"))
+    check(FontPolicy.labels == listOf("14sp", "16sp", "17sp", "19sp", "21sp", "24sp"))
+    check(TtsPolicy.labels == listOf("0.75x", "1.0x", "1.25x", "1.5x"))
+    check(LibraryPolicy.cacheCapLabels == listOf("16MB", "32MB", "64MB", "128MB"))
+    check(LibraryPolicy.cacheCapsMb.all {
+        LibraryPolicy.cacheCapAt(LibraryPolicy.cacheCapIndex(it)) == it })
+    check(LibraryPolicy.cacheCapAt(99) == 128 && LibraryPolicy.cacheCapAt(-1) == 16)
+
+    // Article top buttons: large, two rows of five on a phone,
+    // one row on wide/TV, never the old crammed 48dp row.
+    check(ArticleToolbarPolicy.buttonHeightDp >= 60)
+    check(ArticleToolbarPolicy.libraryHeightDp >= 52)
+    check(ArticleToolbarPolicy.columns(390) == 5)
+    check(ArticleToolbarPolicy.rows(10, 390) == 2)
+    check(ArticleToolbarPolicy.columns(960) == 10)
+    check(ArticleToolbarPolicy.rows(10, 960) == 1)
+    check(ArticleToolbarPolicy.textSizeSp >= 16f)
+
     println("policy tests OK")
 }
