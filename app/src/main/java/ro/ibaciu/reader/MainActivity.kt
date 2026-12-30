@@ -173,9 +173,16 @@ object LayoutPolicy {
     const val cardImageHeightDp = 170
     fun textColWeight(listMode: Boolean) = if (listMode) 1f else 0f
     val layouts = listOf("card", "list", "compact", "magazine")
-    fun normalize(v: String?) = if (v in layouts) v!! else "card"
+    /** List is the default layout (fresh installs, unknown values,
+     *  and the one-time migration of the old Card default). */
+    const val defaultLayout = "list"
+    fun normalize(v: String?) = if (v in layouts) v!! else defaultLayout
     fun next(v: String) = layouts[(layouts.indexOf(normalize(v)) + 1) % layouts.size]
     fun label(v: String) = normalize(v).replaceFirstChar { it.uppercase() }
+    /** Drop-down (Spinner) mapping: position <-> layout value. */
+    fun indexOf(v: String) = layouts.indexOf(normalize(v))
+    fun at(index: Int) = layouts[index.coerceIn(0, layouts.lastIndex)]
+    val labels get() = layouts.map { label(it) }
 }
 object SwipePolicy {
     // right = mark read, left = star; vertical-dominant = scroll/pull.
@@ -229,18 +236,67 @@ object ArticleLinks {
             RegexOption.IGNORE_CASE), "")
         return out
     }
+    private val imgTag = Regex("""<img[^>]+>""", RegexOption.IGNORE_CASE)
+    private val srcAttr = Regex("""src=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+    private fun fileName(url: String) =
+        url.replace("&amp;", "&").substringBefore('?').substringAfterLast('/')
+    /** Remove the poster image from a streaming body: the article
+     *  view shows it once as the hero above the coloured buttons
+     *  (Inoreader order), so the in-body copy — often wrapped in the
+     *  Play anchor, and possibly a different TMDb size (w342 body
+     *  vs w500 thumbnail, same file name) — must not duplicate it.
+     *  Generated PNG buttons are never claimed as the poster. */
+    fun stripPoster(html: String, imageUrl: String): String {
+        if (imageUrl.isBlank()) return html
+        val target = imgTag.findAll(html).firstOrNull { m ->
+            val src = srcAttr.find(m.value)?.groupValues?.get(1) ?: ""
+            src.isNotBlank() && "/feeds/buttons/" !in src &&
+                (src.replace("&amp;", "&") == imageUrl.replace("&amp;", "&") ||
+                    fileName(src) == fileName(imageUrl))
+        }?.value ?: return html
+        var out = anchor.replace(html) { m ->
+            if (target in m.groupValues[2]) "" else m.value
+        }
+        if (out == html) out = html.replace(target, "")
+        out = out.replace(Regex("""<(p|div)[^>]*>\s*(<br\s*/?>)?\s*</\1>""",
+            RegexOption.IGNORE_CASE), "")
+        return out
+    }
 }
 
-/** Pure BACK layering: BACK surfaces the feed sidebar instead of
- *  exiting; closing the sidebar arms a short exit window so a
- *  second BACK really leaves. */
+/** Coloured action buttons exactly as generated into the feeds and
+ *  seen in Inoreader: Play/Trailer large under the poster, the rest
+ *  smaller under them, all pastel with dark text in every theme. */
+object ActionButtonPolicy {
+    fun colorHex(label: String): String = when (label) {
+        "Play" -> "#A6E3A1"
+        "Trailer" -> "#CBA6F7"
+        "Magnet" -> "#FAB387"
+        "IMDb" -> "#F9E2AF"
+        "TMDb" -> "#89B4FA"
+        "EpGuides" -> "#94E2D5"
+        else -> "#CDD6F4"
+    }
+    const val textHex = "#1E1E2E"
+    fun isPrimary(label: String) = label == "Play" || label == "Trailer"
+    /** Display label: Play keeps its ▶, as in the feed buttons. */
+    fun displayLabel(label: String) = if (label == "Play") "▶ Play" else label
+}
+
+/** Pure BACK layering: one BACK closes exactly one layer, topmost
+ *  first, and never does two things at once. Sidebar open over an
+ *  article: BACK collapses only the sidebar, the article underneath
+ *  is untouched. Article open: BACK closes only the article (the
+ *  sidebar does not pop open). Root: BACK exits normally — there
+ *  is no "BACK again to exit" arming any more. */
 object BackPolicy {
-    fun next(state: String, exitArmed: Boolean): String = when (state) {
+    fun next(state: String): String = when (state) {
+        "image" -> "closeImage"
         "pointer" -> "exitPointer"
         "nav" -> "closeNav"
-        "article" -> "articleToNav"
+        "article" -> "closeArticle"
         "search" -> "clearSearch"
-        else -> if (exitArmed) "exit" else "openNav"
+        else -> "exit"
     }
 }
 
@@ -270,7 +326,8 @@ class MainActivity : Activity() {
     private val topButtons = mutableListOf<Button>()
     private var current: Article? = null
     private val prefs by lazy { getSharedPreferences("reader", MODE_PRIVATE) }
-    private var layoutMode = "card"
+    private var layoutMode = LayoutPolicy.defaultLayout
+    private var layoutSpinner: Spinner? = null
     private var unreadOnly = false
     private var sortNewest = true
     private var fontIndex = 2
@@ -298,7 +355,6 @@ class MainActivity : Activity() {
     private var ttsReady = false
     private var ttsSpeaking = false
     private var refreshing = false
-    private var backExitArmedUntil = 0L
     private lateinit var progress: ProgressBar
     private lateinit var emptyView: TextView
 
@@ -324,7 +380,16 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(this)
-        layoutMode = LayoutPolicy.normalize(prefs.getString("layout", "card"))
+        // One-time migration: List becomes the default layout, so a
+        // stored Card from the old default becomes List on first run
+        // after this update. Afterwards the chosen layout is sticky.
+        layoutMode = if (prefs.getBoolean("layoutListDefault", false))
+            LayoutPolicy.normalize(prefs.getString("layout", LayoutPolicy.defaultLayout))
+        else {
+            prefs.edit().putString("layout", LayoutPolicy.defaultLayout)
+                .putBoolean("layoutListDefault", true).apply()
+            LayoutPolicy.defaultLayout
+        }
         unreadOnly = prefs.getBoolean("unreadOnly", false)
         sortNewest = prefs.getBoolean("sortNewest", true)
         fontIndex = FontPolicy.clampIndex(prefs.getInt("fontIndex", 2))
@@ -432,9 +497,52 @@ class MainActivity : Activity() {
         main.addView(searchRow)
 
         status = TextView(this).apply {
-            setTextColor(C.subtext); textSize = 12f; setPadding(dp(14), dp(4), dp(14), dp(4))
+            setTextColor(C.subtext); textSize = 12f; setPadding(dp(14), dp(4), dp(4), dp(4))
+            isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        main.addView(status)
+        // Layout drop-down beside the status line: always visible,
+        // shows the current layout, applies immediately on select.
+        val spinner = Spinner(this).apply {
+            contentDescription = "Layout"
+            isFocusable = true; isFocusableInTouchMode = false
+            background = focusableBg(C.surface)
+            layoutParams = LinearLayout.LayoutParams(dp(118), dp(44))
+                .apply { setMargins(0, dp(2), dp(12), dp(2)) }
+            adapter = object : ArrayAdapter<String>(
+                this@MainActivity, android.R.layout.simple_spinner_item,
+                LayoutPolicy.labels) {
+                override fun getView(pos: Int, convert: View?, parent: ViewGroup): View =
+                    (super.getView(pos, convert, parent) as TextView).apply {
+                        setTextColor(C.text); textSize = 14f
+                        setPadding(dp(12), 0, dp(4), 0)
+                    }
+                override fun getDropDownView(
+                    pos: Int, convert: View?, parent: ViewGroup,
+                ): View = (super.getDropDownView(pos, convert, parent) as TextView).apply {
+                    setTextColor(C.text); setBackgroundColor(C.surface)
+                    textSize = 16f; setPadding(dp(14), dp(12), dp(14), dp(12))
+                }
+            }
+            setSelection(LayoutPolicy.indexOf(layoutMode))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?, view: View?, pos: Int, id: Long,
+                ) {
+                    val chosen = LayoutPolicy.at(pos)
+                    // Programmatic sync fires this too; only a real
+                    // change re-renders.
+                    if (chosen != layoutMode) applyLayout(chosen)
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        }
+        layoutSpinner = spinner
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        statusRow.addView(status); statusRow.addView(spinner)
+        main.addView(statusRow)
 
         adapter = ArticleAdapter(emptyList())
         list = ListView(this).apply {
@@ -763,6 +871,18 @@ class MainActivity : Activity() {
         render(); focusList()
     }
 
+    /** Apply a layout chosen in the drop-down / Options: sticky
+     *  globally across feeds, drop-down kept in sync. */
+    private fun applyLayout(mode: String) {
+        layoutMode = LayoutPolicy.normalize(mode)
+        savePrefs()
+        layoutSpinner?.let {
+            if (it.selectedItemPosition != LayoutPolicy.indexOf(layoutMode))
+                it.setSelection(LayoutPolicy.indexOf(layoutMode))
+        }
+        selectedPos = 0; selectedCol = 0; render()
+    }
+
     private fun savePrefs() {
         prefs.edit().putString("layout", layoutMode)
             .putBoolean("unreadOnly", unreadOnly)
@@ -812,7 +932,7 @@ class MainActivity : Activity() {
     private fun showOptions() {
         val notify = prefs.getStringSet("notifyFolders", emptySet()) ?: emptySet()
         val items = arrayOf(
-            "Layout: ${LayoutPolicy.label(layoutMode)} (tap to change)",
+            "Layout: ${LayoutPolicy.label(layoutMode)} (choose…)",
             "Group: ${GroupPolicy.label(groupMode)}",
             "Unread only: ${if (unreadOnly) "on" else "off"}",
             "Sort: ${if (sortNewest) "newest first" else "oldest first"}",
@@ -840,7 +960,14 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Options")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> layoutMode = LayoutPolicy.next(layoutMode)
+                    0 -> {
+                        AlertDialog.Builder(this).setTitle("Layout")
+                            .setSingleChoiceItems(LayoutPolicy.labels.toTypedArray(),
+                                LayoutPolicy.indexOf(layoutMode)) { dialog, i ->
+                                dialog.dismiss(); applyLayout(LayoutPolicy.at(i))
+                            }.setNegativeButton("Cancel", null).show()
+                        return@setItems
+                    }
                     1 -> groupMode = GroupPolicy.next(groupMode)
                     2 -> unreadOnly = !unreadOnly
                     3 -> sortNewest = !sortNewest
@@ -1110,7 +1237,8 @@ class MainActivity : Activity() {
         val navOpen = navPanel.visibility == View.VISIBLE
         val articleOpen = articlePanel.visibility == View.VISIBLE
         val focus = currentFocus
-        val focusInTopBar = focus != null && topButtons.any { it === focus }
+        val focusInTopBar = focus != null &&
+            (topButtons.any { it === focus } || focus === layoutSpinner)
         val focusInArticleActions = focus?.tag == "articleAction"
 
         when (event.keyCode) {
@@ -1224,9 +1352,11 @@ class MainActivity : Activity() {
     }
 
     /** Layered BACK, intercepted before the focused view (search
-     *  field, article links) can swallow it. BACK shows the feed
-     *  sidebar (from article or list); BACK in the sidebar closes
-     *  it and arms exit, so an immediate second BACK leaves. */
+     *  field, article links) can swallow it. One BACK closes exactly
+     *  one layer: image viewer, pointer, sidebar (only the sidebar —
+     *  an article underneath stays open), article (only the article —
+     *  the sidebar does not pop open), search. At the root BACK
+     *  exits normally; no double-BACK arming. */
     private fun handleBack(): Boolean {
         val state = when {
             imagePanel.visibility == View.VISIBLE -> "image"
@@ -1236,26 +1366,21 @@ class MainActivity : Activity() {
             currentFocus === searchBox || query.isNotEmpty() -> "search"
             else -> "root"
         }
-        if (state == "image") { imagePanel.visibility = View.GONE; return true }
-        when (BackPolicy.next(state, SystemClock.uptimeMillis() < backExitArmedUntil)) {
+        when (BackPolicy.next(state)) {
+            "closeImage" -> imagePanel.visibility = View.GONE
             "exitPointer" -> exitPointerMode()
             "closeNav" -> {
+                // Collapse only the sidebar; whatever is underneath
+                // (article or list) is left exactly as it was.
                 navPanel.visibility = View.GONE
-                backExitArmedUntil = SystemClock.uptimeMillis() + 2500
                 if (articlePanel.visibility == View.VISIBLE) articlePanel.requestFocus()
                 else focusList()
-                Toast.makeText(this, "BACK again to exit", Toast.LENGTH_SHORT).show()
             }
-            "articleToNav" -> {
-                stopTts()
-                articlePanel.visibility = View.GONE; current = null
-                render(); toggleNav()
-            }
+            "closeArticle" -> closeArticle()
             "clearSearch" -> {
                 if (query.isNotEmpty()) searchBox.setText("")
                 focusList()
             }
-            "openNav" -> toggleNav()
             else -> return false
         }
         return true
@@ -1617,26 +1742,86 @@ class MainActivity : Activity() {
         actions.addView(action("‹", 0.7f, "Previous article") { stepArticle(-1) })
         actions.addView(action("›", 0.7f, "Next article") { stepArticle(1) })
         col.addView(actions)
+        // Streaming item (movie/episode): same order as Inoreader —
+        // title, poster, large coloured Play/Trailer under the
+        // poster, smaller coloured links under those, then body.
         val play = ArticleLinks.find(a.bodyHtml, "Play")
         val trailer = ArticleLinks.find(a.bodyHtml, "Trailer")
-        if (play != null || trailer != null) {
-            val watch = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0)
-            }
-            play?.let { url -> watch.addView(action("▶ Play", 1f) { openWatch(url) }) }
-            trailer?.let { url -> watch.addView(action("Trailer", 1f) {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }) }
-            col.addView(watch)
-        }
         val secondary = listOf("Magnet", "IMDb", "TMDb", "EpGuides")
             .mapNotNull { label -> ArticleLinks.find(a.bodyHtml, label)?.let { label to it } }
+        val streaming = play != null || trailer != null || secondary.isNotEmpty()
+        fun colouredAction(label: String, url: String, primary: Boolean): Button {
+            val bg = Color.parseColor(ActionButtonPolicy.colorHex(label))
+            val focused = GradientDrawable().apply {
+                setColor(bg); cornerRadius = dp(14).toFloat()
+                setStroke(dp(3), C.mauve)
+            }
+            return Button(this).apply {
+                text = ActionButtonPolicy.displayLabel(label)
+                setTextColor(Color.parseColor(ActionButtonPolicy.textHex))
+                if (primary) setTypeface(null, Typeface.BOLD)
+                background = StateListDrawable().apply {
+                    addState(intArrayOf(android.R.attr.state_focused), focused)
+                    addState(intArrayOf(), rounded(bg))
+                }
+                tag = "articleAction"; contentDescription = label
+                isFocusable = true; isFocusableInTouchMode = false
+                minWidth = 0; minHeight = dp(if (primary) 56 else 44)
+                textSize = if (primary) 18f else 14f
+                setPadding(dp(6), 0, dp(6), 0); isSingleLine = true
+                layoutParams = LinearLayout.LayoutParams(
+                    0, dp(if (primary) 56 else 44), 1f)
+                    .apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    if (label == "Play") openWatch(url)
+                    else startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }
+            }
+        }
+        col.addView(TextView(this).apply {
+            text = "${a.folder} · ${a.feedTitle}"; setTextColor(C.blue); textSize = 13f
+            setPadding(0, dp(16), 0, dp(6))
+        })
+        col.addView(TextView(this).apply {
+            text = a.title; setTextColor(C.text); textSize = 24f; setTypeface(null, Typeface.BOLD)
+        })
+        col.addView(TextView(this).apply {
+            val when_ = if (a.published > 0) DateUtils.getRelativeTimeSpanString(a.published) else ""
+            text = listOf(a.author, when_.toString()).filter { it.isNotBlank() }.joinToString(" · ")
+            setTextColor(C.subtext); textSize = 13f; setPadding(0, dp(8), 0, dp(14))
+        })
+        // Poster/hero: streaming items always (exactly one poster,
+        // above the coloured buttons); other articles when the feed
+        // provides the image outside the body.
+        val showHero = a.imageUrl.isNotBlank() &&
+            (streaming || !a.bodyHtml.contains(a.imageUrl))
+        if (showHero) {
+            val hero = ImageView(this).apply {
+                // Hidden until a bitmap actually loads: a failed hero
+                // must not leave a large empty placeholder block.
+                visibility = View.GONE
+                adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+                maxHeight = dp(if (streaming) 420 else 320)
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+                    .apply { bottomMargin = dp(if (streaming) 10 else 14) }
+            }
+            hero.setOnClickListener { showImageViewer(a.imageUrl, a.link) }
+            col.addView(hero); ImageLoader.into(hero, a.imageUrl, a.link)
+        }
+        if (play != null || trailer != null) {
+            val watch = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, 0)
+            }
+            play?.let { watch.addView(colouredAction("Play", it, true)) }
+            trailer?.let { watch.addView(colouredAction("Trailer", it, true)) }
+            col.addView(watch)
+        }
         if (secondary.isNotEmpty()) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0)
             }
             secondary.forEach { (label, url) ->
-                row.addView(action(label, 1f) {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) })
+                row.addView(colouredAction(label, url, false))
             }
             col.addView(row)
         }
@@ -1667,36 +1852,15 @@ class MainActivity : Activity() {
             })
         }
         col.addView(TextView(this).apply {
-            text = "${a.folder} · ${a.feedTitle}"; setTextColor(C.blue); textSize = 13f
-            setPadding(0, dp(16), 0, dp(6))
-        })
-        col.addView(TextView(this).apply {
-            text = a.title; setTextColor(C.text); textSize = 24f; setTypeface(null, Typeface.BOLD)
-        })
-        col.addView(TextView(this).apply {
-            val when_ = if (a.published > 0) DateUtils.getRelativeTimeSpanString(a.published) else ""
-            text = listOf(a.author, when_.toString()).filter { it.isNotBlank() }.joinToString(" · ")
-            setTextColor(C.subtext); textSize = 13f; setPadding(0, dp(8), 0, dp(14))
-        })
-        // Hero image when the feed provides one outside the body.
-        if (a.imageUrl.isNotBlank() && !a.bodyHtml.contains(a.imageUrl)) {
-            val hero = ImageView(this).apply {
-                // Hidden until a bitmap actually loads: a failed hero
-                // must not leave a large empty placeholder block.
-                visibility = View.GONE
-                adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
-                maxHeight = dp(320)
-                layoutParams = LinearLayout.LayoutParams(-1, -2)
-                    .apply { bottomMargin = dp(14) }
-            }
-            hero.setOnClickListener { showImageViewer(a.imageUrl, a.link) }
-            col.addView(hero); ImageLoader.into(hero, a.imageUrl, a.link)
-        }
-        col.addView(TextView(this).apply {
             val maxW = (resources.displayMetrics.widthPixels - dp(36)).coerceAtLeast(dp(200))
-            text = Html.fromHtml(ArticleLinks.strip(a.bodyHtml), Html.FROM_HTML_MODE_COMPACT,
+            val bodyHtml = ArticleLinks.strip(
+                if (streaming && showHero)
+                    ArticleLinks.stripPoster(a.bodyHtml, a.imageUrl)
+                else a.bodyHtml)
+            text = Html.fromHtml(bodyHtml, Html.FROM_HTML_MODE_COMPACT,
                 ImageLoader.getter(this, a.link, maxW), null)
             setTextColor(C.text); textSize = FontPolicy.size(fontIndex); setLineSpacing(0f, 1.35f)
+            setPadding(0, dp(12), 0, 0)
             movementMethod = android.text.method.LinkMovementMethod.getInstance()
             setTextIsSelectable(true)
             bodyTextView = this
@@ -2458,10 +2622,13 @@ class MainActivity : Activity() {
                     }
                     fun chip(label: String, url: String, watch: Boolean) =
                         TextView(this@MainActivity).apply {
-                            text = label; setTextColor(C.base); textSize = 14f
+                            text = label
+                            setTextColor(Color.parseColor(ActionButtonPolicy.textHex))
+                            textSize = 14f
                             setTypeface(null, Typeface.BOLD)
-                            background = rounded(
-                                if (label.contains("Play")) C.green else C.mauve, 10)
+                            background = rounded(Color.parseColor(
+                                ActionButtonPolicy.colorHex(
+                                    if (label.contains("Play")) "Play" else "Trailer")), 10)
                             setPadding(dp(14), dp(8), dp(14), dp(8))
                             layoutParams = LinearLayout.LayoutParams(-2, -2)
                                 .apply { rightMargin = dp(8) }

@@ -24,8 +24,12 @@ key for every release — never lose/rotate it).
   read, swipe left to star. ✓✓ marks the current view read. Swipe,
   mark-all and scroll-marking show an Undo bar (5s). Pull down to
   refresh (progress shown per feed).
-- ⚙ Options: Card/List/Compact/Magazine layout (thumbnails/posters,
-  Play and Trailer chips on movie cards), grouping by feed/date with
+- Layout drop-down beside the status line (List by default;
+  Card/List/Compact/Magazine, also in ⚙ Options; thumbnails/posters,
+  Play and Trailer chips on movie cards). Movie/episode articles
+  show the poster, then large coloured ▶ Play/Trailer buttons under
+  it and smaller coloured Magnet/IMDb/TMDb/EpGuides under those.
+- ⚙ Options: grouping by feed/date with
   collapsible headers, unread-only, newest/oldest sort, opt-in
   scroll-marks-read, themes (Catppuccin Mocha, Midnight OLED, Slate,
   Light), listen speed, background refresh (off/1h/3h/6h, unmetered
@@ -36,9 +40,10 @@ key for every release — never lose/rotate it).
 - Fire TV remote: D-pad Up/Down jumps between articles (selected card
   has a mauve ring), OK opens, Left/MENU opens nav, hold MENU for the
   virtual pointer (OK taps, BACK exits). In an article D-pad scrolls
-  and Left/Right move to the previous/next article. BACK shows the feed sidebar (from article or list);
-  BACK in the sidebar closes it and an immediate second BACK exits.
-  Pointer mode BACK exits the pointer first.
+  and Left/Right move to the previous/next article. BACK closes
+  exactly one layer: sidebar open → collapses only the sidebar;
+  article open → closes only the article; root → exits. Pointer
+  mode BACK exits the pointer first.
 - Original implementation; UI patterns are generic reader conventions
   (drawer, unread counts, cards). No third-party code/assets/branding.
 
